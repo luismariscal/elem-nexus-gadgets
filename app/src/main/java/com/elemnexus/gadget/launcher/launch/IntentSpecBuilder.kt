@@ -1,5 +1,6 @@
 package com.elemnexus.gadget.launcher.launch
 
+import android.annotation.SuppressLint
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -313,6 +314,11 @@ object IntentSpecBuilder {
     private val ALLOWED_FLAG_MASK: Int =
         FLAG_NAMES.values.fold(0) { acc, bit -> acc or bit }
 
+    // WrongConstant is suppressed ONLY here: lint cannot see that
+    // `bits` is validated against ALLOWED_FLAG_MASK immediately before
+    // assignment (every set bit is a genuine Intent flag constant from
+    // FLAG_NAMES), and named flags resolve through that same map.
+    @SuppressLint("WrongConstant")
     private fun applyFlags(intent: Intent, flags: Any) {
         when (flags) {
             is Number -> {
