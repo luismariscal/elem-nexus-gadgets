@@ -14,7 +14,9 @@ dependencies {
     compileOnly("com.google.code.gson:gson:2.11.0")
 }
 
-jar {
+// KTS: the bare `jar { }` accessor does not exist for a java-library
+// project (CI run 52631975404) — configure the Jar task by name.
+tasks.named<Jar>("jar") {
     manifest {
         attributes("Lint-Registry-v2" to "com.elemnexus.gadget.launcher.lint.GadgetIssueRegistry")
     }
