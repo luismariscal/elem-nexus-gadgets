@@ -85,7 +85,11 @@ android {
         }
         sourceSets {
             getByName("main") {
-                python.srcDirs("src/main/python", "../sdk/linux/src")
+                // Chaquopy 17 KTS DSL: srcDir directly on the Chaquopy
+                // source set (the Groovy-era python.srcDirs form does
+                // not exist in the Kotlin DSL — CI run 52626271938).
+                srcDir("src/main/python")
+                srcDir("../sdk/linux/src")
             }
         }
     }
