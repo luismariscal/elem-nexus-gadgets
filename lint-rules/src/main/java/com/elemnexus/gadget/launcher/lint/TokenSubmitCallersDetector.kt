@@ -11,6 +11,7 @@ import com.android.tools.lint.detector.api.Severity
 import com.android.tools.lint.detector.api.SourceCodeScanner
 import com.intellij.psi.PsiMethod
 import org.jetbrains.uast.UCallExpression
+import org.jetbrains.uast.UClass
 import org.jetbrains.uast.ULambdaExpression
 import org.jetbrains.uast.getParentOfType
 
@@ -61,7 +62,10 @@ class TokenSubmitCallersDetector : Detector(), SourceCodeScanner {
             return
         }
         val site = sites.singleOrNull() ?: return
-        val enclosingClass = site.node.getContainingUClass()?.qualifiedName ?: ""
+        // getContainingUClass() is unresolved against lint-api 31.9.2's
+        // bundled UAST (CI run 52632187390); walking to the nearest
+        // containing UClass via getParentOfType is the same lookup.
+        val enclosingClass = site.node.getParentOfType<UClass>(true)?.qualifiedName ?: ""
         val inLambda = site.node.getParentOfType<ULambdaExpression>(true) != null
         if (enclosingClass != ONBOARDING_ACTIVITY || !inLambda) {
             site.context.report(
