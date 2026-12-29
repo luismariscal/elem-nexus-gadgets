@@ -1,0 +1,9 @@
+# Python dependencies for the Chaquopy build (Python 3.11, arm64-v8a).
+# Pins mirror the set the pinned upstream SDK is known to run against on
+# Android (see RESEARCH.md §1.1); wheels come from Chaquopy's repository.
+cryptography==42.0.8
+websockets==17.2
+cffi==1.17.1
+chaquopy-libffi==3.3
+async-timeout==5.0.1
+pycparser==3.0

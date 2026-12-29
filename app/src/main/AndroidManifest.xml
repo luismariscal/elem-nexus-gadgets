@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ELEM Launcher — manifest.
+
+  Permission set is exactly Spec v1.4.1, Launcher §4. The broad
+  package-visibility permission is deliberately ABSENT (director
+  decision, v1.4): pre-resolution is advisory and NO_ACTIVITY is
+  produced only by an actual failed start.
+  Location exists only as the API 26-30 BLE-scan declaration below.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Muse SDK pairing/session traffic only -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Persistent command channel (specialUse foreground service) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
+    <!-- Session status and launch fallback notifications -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Locked-screen fallback (user grant on Android 14+) -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+
+    <!-- Legacy Bluetooth for pairing on API 26-30 only -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <!-- Dangerous; requested at runtime ONLY on API 26-30 and ONLY for the
+         foreground BLE pairing scan. Never used by sessions, navigation,
+         launches, or background scanning. -->
+    <uses-permission
+        android:name="android.permission.ACCESS_FINE_LOCATION"
+        android:maxSdkVersion="30" />
+
+    <!-- Nearby Devices / BLE pairing on API 31+ (no location) -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_SCAN"
+        android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+
+    <!-- Background-activity-start opportunity while unlocked (supported
+         versions). NOT an overlay above the lock screen. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+
+    <!-- Direct Boot / boot / user-unlocked recovery -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Short reconnect and launch work through transient Doze -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <!-- Lets ACTION_SET_ALARM / ACTION_SET_TIMER intents be honored by
+         supporting clock apps (Launcher §2, intent command). -->
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+    <!-- Package visibility: Maps + launcher activities only. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <package android:name="com.google.android.apps.maps" />
+    </queries>
+
+    <application
+        android:name=".LauncherApp"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.ElemLauncher"
+        android:usesCleartextTraffic="false">
+
+        <!-- G6: arbitrary activity intents are enabled by design and gated
+             by the first-run, revocable consent (Settings). -->
+        <meta-data
+            android:name="ai.elemnexus.gadget.ARBITRARY_INTENTS"
+            android:value="true" />
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <activity
+            android:name=".pairing.OnboardingActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".places.PlacesEditorActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".ui.SettingsActivity"
+            android:exported="false" />
+
+        <!-- Observable direct-launch trampoline (Launcher §1). -->
+        <activity
+            android:name=".launch.LaunchTrampolineActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:theme="@style/Theme.ElemLauncher.Trampoline" />
+
+        <!-- Lock-screen fallback target for launcher_fallback notifications. -->
+        <activity
+            android:name=".launch.FallbackLaunchActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true" />
+
+        <!-- Foreground service owning the Chaquopy runtime + Muse session. -->
+        <service
+            android:name=".service.SessionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Long-lived bidirectional command channel between the user's Muse agent and this device; not media, navigation, phone-call, or data-sync; must remain available while the device is locked and other apps are visible; a persistent status notification is shown." />
+        </service>
+
+        <!-- Direct Boot aware boot/update recovery (§0.3, §0.5). -->
+        <receiver
+            android:name=".service.BootReceiver"
+            android:directBootAware="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.USER_UNLOCKED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

@@ -1,0 +1,64 @@
+name: Build ELEM Gadget Launcher
+
+# Mirrors the ELEM NEXUS pattern: build an UNSIGNED release APK in CI.
+# Luis signs install builds himself with gadget.p12 on his own machine
+# (Spec C3/C6) — no signing keys ever enter this repo or CI.
+# Assumes this project is the repo root of luismariscal/elem-nexus-gadgets
+# (if the standby app later shares the repo, move this file to the repo
+# root and prefix paths with the app directory).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Python 3.11 (Chaquopy buildPython)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Verify vendored SDK pin (unmodified, commit b1a3822)
+        run: bash scripts/verify-sdk-pin.sh
+
+      - name: Python overlay tests
+        run: python3 -m unittest discover -s tests_python -v
+
+      - name: Kotlin unit tests
+        run: gradle :launcher:testReleaseUnitTest --stacktrace
+
+      - name: Lint (includes TokenSubmitCallers + BriefContentWriters)
+        run: gradle :launcher:lintRelease --stacktrace
+
+      - name: Assemble unsigned release APK
+        run: gradle :launcher:assembleRelease --stacktrace
+
+      - name: Hash the APK
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          sha256sum "$APK" | tee apk-sha256.txt
+
+      - name: Upload unsigned APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ELEM-GADGET-LAUNCHER-unsigned
+          path: |
+            app/build/outputs/apk/release/*.apk
+            apk-sha256.txt
+          retention-days: 7
