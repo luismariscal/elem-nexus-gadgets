@@ -12,8 +12,11 @@ never signs in to Muse inside a browser on this device:
 
 FIX-PASS-001 step 2 (findings C2-01..C2-05): this flow FAILS CLOSED.
 
-- Every step requires HTTP 200 AND a JSON-object body of the expected
-  shape; redirects are refused; response bodies are size-bounded and
+- Every step requires an HTTP 2xx status AND a JSON-object body of
+  the expected shape (FIX-PASS-005: the service answers 201 Created
+  on success for at least /auth/start, so the status gate is any
+  2xx, never one exact code — the body shape checks remain the
+  fail-closed gate); redirects are refused; response bodies are size-bounded and
   content-type-checked (step 10 HTTP discipline).
 - The mint response is accepted only with BOTH an access token and a
   refresh token of plausible device-token shape and token_type
@@ -184,6 +187,15 @@ def _http_outcome(status: int, exc_kind: str | None) -> str:
     if 500 <= status < 600:
         return "http_5xx"
     return "http_other"
+
+
+def _is_success(status: int) -> bool:
+    """FIX-PASS-005: the acceptance gate for every sign-in step. The
+    auth service returns 201 Created on success for at least
+    /auth/start, so success is any 2xx — never one exact code. This
+    widens ONLY the status gate; every fail-closed body shape check
+    at the steps below is unchanged."""
+    return 200 <= status < 300
 
 
 def _exc_kind(err: BaseException) -> str:
@@ -438,26 +450,26 @@ class _Session:
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="start",
-            outcome="accepted" if status == 200 else "rejected",
+            outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
         )
         if status == 0:
             self.clear()
             return "error:network"
-        if status != 200:
+        if not _is_success(status):
             self.clear()
             return "error:rejected"
         status, data = self.http.post("/auth/send_otp", {"contact": self.contact})
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="send_otp",
-            outcome="accepted" if status == 200 else "rejected",
+            outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
         )
         if status == 0:
             self.clear()
             return "error:network"
-        if status != 200:
+        if not _is_success(status):
             self.clear()
             return "error:rejected"
         return "otp_sent"
@@ -497,19 +509,19 @@ class _Session:
             return "error:rejected"
         body = {"code": code.strip(), "contact": self.contact}
         status, data = self.http.post("/auth/confirm_otp", body)
-        token = _first_token(data, _SESSION_KEYS) if status == 200 else None
+        token = _first_token(data, _SESSION_KEYS) if _is_success(status) else None
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="confirm_otp",
             outcome=(
-                "rejected" if status != 200
+                "rejected" if not _is_success(status)
                 else "accepted" if token else "unknown_shape"
             ),
             error_label=_server_error_label(data),
         )
         if status == 0:
             return "error:network"
-        if status != 200:
+        if not _is_success(status):
             self.failed_codes += 1
             if self.failed_codes >= MAX_CODE_ATTEMPTS:
                 self.clear()
@@ -539,12 +551,12 @@ class _Session:
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="two_factor_send",
-            outcome="accepted" if status == 200 else "rejected",
+            outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
         )
         if status == 0:
             return "error:network"
-        if status != 200:
+        if not _is_success(status):
             return "error:rejected"
         return "otp_sent"
 
@@ -584,19 +596,19 @@ class _Session:
         status, data = self.http.post(
             "/auth/two_factor", {"code": code.strip()}, bearer=self.session_token
         )
-        token = _first_token(data, _SESSION_KEYS) if status == 200 else None
+        token = _first_token(data, _SESSION_KEYS) if _is_success(status) else None
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="two_factor",
             outcome=(
-                "rejected" if status != 200
+                "rejected" if not _is_success(status)
                 else "accepted" if token else "unknown_shape"
             ),
             error_label=_server_error_label(data),
         )
         if status == 0:
             return "error:network"
-        if status != 200:
+        if not _is_success(status):
             self.failed_codes += 1
             if self.failed_codes >= MAX_CODE_ATTEMPTS:
                 self.clear()
@@ -666,12 +678,12 @@ class _Session:
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="mint",
-            outcome="accepted" if status == 200 else "rejected",
+            outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
         )
         if status == 0:
             return "error:network"
-        if status != 200:
+        if not _is_success(status):
             return "error:rejected"
 
         # C2-02: shape validation. Both tokens, device type, plausible
