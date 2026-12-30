@@ -3,12 +3,42 @@
 Drives the api.muse.ai auth endpoints from inside the app so Luis
 never signs in to Muse inside a browser on this device:
 
-    POST /auth/start
-    POST /auth/send_otp        {contact}
-    POST /auth/confirm_otp     {code}
-    POST /auth/two_factor/send_code   (only if two-factor is required)
-    POST /auth/two_factor      {code}
-    POST /device_token/mint    {device_id, sdk_token} -> device token
+    POST /auth/start           {device_id, waterfall_id}
+                               -> access_token (the temp token)
+    POST /auth/send_otp        {contact_point, device_id, waterfall_id}
+                               Bearer temp -> auth_state
+    POST /auth/confirm_otp     {auth_state, otp_code, device_id,
+                               waterfall_id}      Bearer temp
+                               -> abra/frl credentials, or two-factor
+    POST /auth/two_factor/send_code
+                               {device_id, method_id, two_factor_state,
+                               waterfall_id}      Bearer temp
+    POST /auth/two_factor      {code, device_id, method_id,
+                               two_factor_state, waterfall_id}
+                               Bearer temp -> abra/frl credentials
+    POST /device_token/mint    {device_id, sdk_token}
+                               Bearer abra, then frl -> device token
+
+FIX-PASS-007 (LAUNCHER-009): the wire shapes above are the
+REFERENCE contract — Connor Rhodes' muse-launcher hatch_login
+(adapted from jmccardle/hatch-login, Apache-2.0), read in full
+before this pass. Passes 001-006 had invented different shapes
+({contact} to start, a bearer-less send_otp, a session_token
+expected back from confirm) and the live API refused them in
+sequence (201-with-account-branch-keys, 401, 400). The session now
+carries the reference state — node_id as device_id, a per-session
+uuid4 waterfall_id, the temp token, auth_state, the two-factor
+state/methods/chosen method_id, and the captured abra/frl
+credentials — and every step sends exactly the reference body.
+Where the reference and the old code disagreed, the reference won
+on wire shape and this file's hardening won on validation
+strictness (see FIX-PASS-007.md for the field-by-field mapping).
+
+One naming note: the reference Session stores the start token in
+an attribute called temp_token, but the VALUE comes from the start
+body's "access_token" key — the reference code and its tests are
+unambiguous, and the live start response carries access_token.
+This file follows the code, not the attribute name.
 
 FIX-PASS-001 step 2 (findings C2-01..C2-05): this flow FAILS CLOSED.
 
@@ -26,17 +56,14 @@ FIX-PASS-001 step 2 (findings C2-01..C2-05): this flow FAILS CLOSED.
   anything is written; the previous pairing survives untouched until
   the new record is verified, then replaces it atomically through the
   SDK's config.save_json, with a post-save re-read (C2-03).
-- FIX-PASS-006 (LAUNCHER-008): /auth/start's success body is now
-  read for a session token (the _SESSION_KEYS family). On-device
-  evidence (LAUNCHER-007, attempt db0d31bd) showed start accepted
-  at 201 but the following bearer-less /auth/send_otp refused with
-  HTTP 401 — the working hypothesis is that start issues the
-  session token send_otp and confirm_otp expect as their Bearer.
-  When start yields a token it is stored on the session and
-  presented to both steps; when it yields none, both steps are
-  called exactly as before (no bearer) — the new diagnostics log
-  the start body's key NAMES (never values) so the hypothesis is
-  settled by the next device run either way.
+- FIX-PASS-006 (LAUNCHER-008, superseded by FIX-PASS-007):
+  /auth/start's success body was read for a session token and
+  presented as the Bearer to send_otp/confirm_otp. On-device
+  evidence showed start does return an access_token and the
+  bearer moved send_otp from 401 to 400 — the token was real,
+  but the request BODIES were still the invented ones. The
+  reference contract (FIX-PASS-007) is the actual fix; the
+  key-NAMES diagnostics from that pass are kept for start.
 - Persisted endpoint values are validated against the
   SPEC-AMENDMENT-001 allowlist; out-of-list values fall back to the
   SDK defaults (C2-01).
@@ -62,6 +89,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import uuid
 
 from elemlaunch import pairing as pairing_mod
 
@@ -83,9 +111,6 @@ PAIRING_KEYS = (
     "noise_host",
     "access_token_saved_at",
 )
-
-_SESSION_KEYS = ("session_token", "access_token", "abra_access_token", "frl_access_token", "token")
-
 
 # ---------------------------------------------------------------------------
 # FIX-PASS-004: label-only sign-in diagnostics.
@@ -353,19 +378,21 @@ def _token_shape_ok(value) -> bool:
     return isinstance(value, str) and bool(_TOKEN_SHAPE.fullmatch(value))
 
 
-def _first_token(data: dict, keys) -> str | None:
-    for key in keys:
+def _capture_credentials(data: dict) -> dict | None:
+    """FIX-PASS-007: the reference's credential capture, hardened.
+    A confirm / two-factor success body must carry an
+    abra_access_token or a frl_access_token; the candidates are
+    kept (in reference order, abra first) only when they pass the
+    token shape check, and the result is None when neither does —
+    a 2xx without a usable credential is a protocol failure, never
+    a mint opportunity (the N-04 rule, restated for this contract).
+    """
+    captured = {}
+    for key in ("abra_access_token", "frl_access_token"):
         value = data.get(key)
         if _token_shape_ok(value):
-            return value
-    return None
-
-
-def _needs_two_factor(data: dict) -> bool:
-    if data.get("two_factor_required") is True:
-        return True
-    step = str(data.get("next_step") or data.get("status") or "")
-    return "two_factor" in step or "2fa" in step.lower()
+            captured[key] = value
+    return captured or None
 
 
 def _validated_endpoints(data: dict) -> tuple[str, str, str]:
@@ -411,7 +438,25 @@ class _Session:
         self.state_dir = state_dir
         self.http = _Http()
         self.contact: str | None = None
-        self.session_token: str | None = None
+        # FIX-PASS-007: the reference session state. device_id is
+        # this install's node id (the SDK identity derivation, the
+        # same source _mint used before this pass); waterfall_id is
+        # one uuid4 per sign-in session, shared by every step;
+        # temp_token is /auth/start's access_token; auth_state is
+        # send_otp's handle for confirm; the two_factor fields hold
+        # the confirm branch's state, method list, and the chosen
+        # method_id; credentials holds the captured abra/frl pair
+        # the mint spends. All of it is credential-grade: held in
+        # memory only, never logged, never returned to Kotlin.
+        self.device_id: str | None = None
+        self.waterfall_id: str | None = None
+        self.temp_token: str | None = None
+        self.auth_state: str | None = None
+        self.flow: str = ""
+        self.two_factor_state: str | None = None
+        self.two_factor_methods: list = []
+        self.method_id: str | None = None
+        self.credentials: dict | None = None
         self.failed_codes = 0
         # FIX-PASS-004 diagnostics state: a random attempt id and the
         # begin() timestamp join the send->confirm events of one flow;
@@ -426,10 +471,23 @@ class _Session:
         """C2-04: no session/contact state survives begin, success, or
         a terminal failure."""
         self.contact = None
-        self.session_token = None
+        self.device_id = None
+        self.waterfall_id = None
+        self.temp_token = None
+        self.auth_state = None
+        self.flow = ""
+        self.two_factor_state = None
+        self.two_factor_methods = []
+        self.method_id = None
+        self.credentials = None
         self.failed_codes = 0
         self.attempt_id = None
         self.created_at = None
+
+    def _has_session(self) -> bool:
+        """A live post-send_otp session: the temp token and the
+        auth_state are the two halves every later step needs."""
+        return self.temp_token is not None and self.auth_state is not None
 
     # -- diagnostics helpers (FIX-PASS-004) ------------------------------
 
@@ -482,23 +540,32 @@ class _Session:
         if validation != "ok":
             return "error:rejected"
         self.contact = contact.strip()
-        status, data = self.http.post("/auth/start", {"contact": self.contact})
-        # FIX-PASS-006: start may issue the session token the later
-        # steps expect as their Bearer (see header note). Extract it
-        # with the same shape discipline confirm uses; when start
-        # yields none, the flow proceeds exactly as before,
-        # bearer-less — never a failure in itself.
-        start_token = (
-            _first_token(data, _SESSION_KEYS) if _is_success(status) else None
+        # FIX-PASS-007: session identity, sourced exactly where the
+        # mint step sourced it before this pass — the node id from
+        # the SDK identity (env.setup ran in the entry point), and
+        # one fresh waterfall_id for this sign-in session. The SDK
+        # token value itself is NOT read here: pairing.py's B-m01
+        # contract makes consume_staged_token the only read of the
+        # staged token, at mint time (see FIX-PASS-007.md).
+        from musegadget import identity
+
+        self.device_id = identity.load_or_create().node_id
+        self.waterfall_id = str(uuid.uuid4())
+        # /auth/start takes NO contact (reference): it opens the
+        # session for this device and issues the temp token under
+        # the body's access_token key.
+        status, data = self.http.post(
+            "/auth/start",
+            {"device_id": self.device_id, "waterfall_id": self.waterfall_id},
         )
-        if start_token:
-            self.session_token = start_token
+        temp_token = data.get("access_token") if _is_success(status) else None
+        temp_ok = _token_shape_ok(temp_token)
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="start",
             outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
-            start_token_present=start_token is not None,
+            temp_token_present=temp_ok,
         )
         _diag_response_keys(self.attempt_id, "start", data)
         if status == 0:
@@ -507,16 +574,33 @@ class _Session:
         if not _is_success(status):
             self.clear()
             return "error:rejected"
-        send_bearer = self.session_token
+        if not temp_ok:
+            # A 2xx start without its temp token is a protocol
+            # failure, not a session (fail-closed shape rule).
+            self.clear()
+            return "error:no_token"
+        self.temp_token = temp_token
+        # /auth/send_otp (reference): the contact travels under
+        # contact_point, the temp token is the Bearer, and the
+        # reply's auth_state is the handle confirm_otp requires.
         status, data = self.http.post(
-            "/auth/send_otp", {"contact": self.contact}, bearer=send_bearer
+            "/auth/send_otp",
+            {
+                "contact_point": self.contact,
+                "device_id": self.device_id,
+                "waterfall_id": self.waterfall_id,
+            },
+            bearer=self.temp_token,
         )
+        auth_state = data.get("auth_state") if _is_success(status) else None
+        auth_ok = isinstance(auth_state, str) and bool(auth_state)
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="send_otp",
             outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
-            bearer_present=send_bearer is not None,
+            bearer_present=True,
+            auth_state_present=auth_ok,
         )
         if status == 0:
             self.clear()
@@ -524,11 +608,19 @@ class _Session:
         if not _is_success(status):
             self.clear()
             return "error:rejected"
+        if not auth_ok:
+            # Same fail-closed rule as start: a 2xx send_otp
+            # without its auth_state cannot be confirmed against.
+            self.clear()
+            return "error:no_token"
+        self.auth_state = auth_state
+        flow = data.get("flow")
+        self.flow = flow if isinstance(flow, str) else ""
         return "otp_sent"
 
     def confirm(self, code: str, attempt_id: str | None = None) -> str:
         attempt = self._adopt_attempt(attempt_id)
-        session_present = self.contact is not None
+        session_present = self._has_session()
         session_age_s = (
             int(time.time() - self.created_at)
             if self.created_at is not None else -1
@@ -552,58 +644,107 @@ class _Session:
         return result
 
     def _confirm_inner(self, code: str) -> str:
-        if self.contact is None:
+        if not self._has_session():
             return "error:rejected"
         if self.failed_codes >= MAX_CODE_ATTEMPTS:
             self.clear()
             return "error:locked"
         if not isinstance(code, str) or not (1 <= len(code.strip()) <= 64):
             return "error:rejected"
-        body = {"code": code.strip(), "contact": self.contact}
-        # FIX-PASS-006: present the session token when one is held
-        # (e.g. issued by /auth/start); bearer=None when absent is
-        # exactly the pre-pass behavior.
+        # Reference body: the auth_state from send_otp and the code
+        # under otp_code, temp token as Bearer. The contact is NOT
+        # re-sent — the session state names the account.
         status, data = self.http.post(
-            "/auth/confirm_otp", body, bearer=self.session_token
+            "/auth/confirm_otp",
+            {
+                "auth_state": self.auth_state,
+                "otp_code": code.strip(),
+                "device_id": self.device_id,
+                "waterfall_id": self.waterfall_id,
+            },
+            bearer=self.temp_token,
         )
-        token = _first_token(data, _SESSION_KEYS) if _is_success(status) else None
+        success = _is_success(status)
+        two_factor = bool(success and data.get("two_factor_required"))
+        captured = (
+            _capture_credentials(data) if success and not two_factor else None
+        )
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="confirm_otp",
             outcome=(
-                "rejected" if not _is_success(status)
-                else "accepted" if token else "unknown_shape"
+                "rejected" if not success
+                else "accepted" if (two_factor or captured) else "unknown_shape"
             ),
             error_label=_server_error_label(data),
+            credentials_present=captured is not None,
+            two_factor_required=two_factor,
         )
         if status == 0:
             return "error:network"
-        if not _is_success(status):
+        if not success:
             self.failed_codes += 1
             if self.failed_codes >= MAX_CODE_ATTEMPTS:
                 self.clear()
                 return "error:locked"
             return "error:rejected"
-        if token:
-            self.session_token = token
-        if not self.session_token:
-            # N-04 (FIX-PASS-002): a success-shaped response WITHOUT
-            # a session token is a protocol error, not a mint
-            # opportunity — never proceed to mint bearer-less.
+        if two_factor:
+            # Reference branch shape: a nonempty two_factor_methods
+            # list AND a two_factor_state string, or the branch is
+            # unusable and the response is refused outright.
+            methods = data.get("two_factor_methods")
+            tf_state = data.get("two_factor_state")
+            if (
+                not isinstance(methods, list)
+                or not methods
+                or not isinstance(tf_state, str)
+            ):
+                self.clear()
+                return "error:rejected"
+            self.two_factor_methods = methods
+            self.two_factor_state = tf_state
+            return "two_factor_required"
+        if captured is None:
+            # N-04 (FIX-PASS-002), restated for this contract: a
+            # success-shaped response WITHOUT abra/frl credentials
+            # is a protocol error, not a mint opportunity.
             self.clear()
             return "error:no_token"
-        if _needs_two_factor(data):
-            return "two_factor_required"
+        self.credentials = captured
         return self._mint()
 
     def send_two_factor(self, index: int, attempt_id: str | None = None) -> str:
         self._adopt_attempt(attempt_id)
-        if self.session_token is None:
+        if (
+            self.temp_token is None
+            or self.two_factor_state is None
+            or not self.two_factor_methods
+        ):
             return "error:rejected"
-        if not isinstance(index, int) or isinstance(index, bool) or not (0 <= index <= 16):
+        # The Kotlin contract passes an INDEX (the reference's own
+        # send_two_factor does the same); it selects the method
+        # whose method_id goes on the wire. The index is bounded by
+        # the actual method list now, not an invented range.
+        if (
+            not isinstance(index, int)
+            or isinstance(index, bool)
+            or not (0 <= index < len(self.two_factor_methods))
+        ):
             return "error:rejected"
+        method = self.two_factor_methods[index]
+        method_id = method.get("method_id") if isinstance(method, dict) else None
+        if not isinstance(method_id, str) or not method_id:
+            return "error:rejected"
+        self.method_id = method_id
         status, data = self.http.post(
-            "/auth/two_factor/send_code", {"index": index}, bearer=self.session_token
+            "/auth/two_factor/send_code",
+            {
+                "device_id": self.device_id,
+                "method_id": method_id,
+                "two_factor_state": self.two_factor_state,
+                "waterfall_id": self.waterfall_id,
+            },
+            bearer=self.temp_token,
         )
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
@@ -619,7 +760,7 @@ class _Session:
 
     def finish_two_factor(self, code: str, attempt_id: str | None = None) -> str:
         attempt = self._adopt_attempt(attempt_id)
-        session_present = self.session_token is not None
+        session_present = self._has_session()
         session_age_s = (
             int(time.time() - self.created_at)
             if self.created_at is not None else -1
@@ -643,41 +784,57 @@ class _Session:
         return result
 
     def _finish_two_factor_inner(self, code: str) -> str:
-        if self.session_token is None:
+        if (
+            self.temp_token is None
+            or self.two_factor_state is None
+            or self.method_id is None
+        ):
             return "error:rejected"
         if self.failed_codes >= MAX_CODE_ATTEMPTS:
             self.clear()
             return "error:locked"
         if not isinstance(code, str) or not (1 <= len(code.strip()) <= 64):
             return "error:rejected"
+        # Reference body: the code under plain "code" (confirm_otp
+        # used otp_code), the chosen method_id and the two-factor
+        # state, temp token as Bearer.
         status, data = self.http.post(
-            "/auth/two_factor", {"code": code.strip()}, bearer=self.session_token
+            "/auth/two_factor",
+            {
+                "code": code.strip(),
+                "device_id": self.device_id,
+                "method_id": self.method_id,
+                "two_factor_state": self.two_factor_state,
+                "waterfall_id": self.waterfall_id,
+            },
+            bearer=self.temp_token,
         )
-        token = _first_token(data, _SESSION_KEYS) if _is_success(status) else None
+        success = _is_success(status)
+        captured = _capture_credentials(data) if success else None
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="two_factor",
             outcome=(
-                "rejected" if not _is_success(status)
-                else "accepted" if token else "unknown_shape"
+                "rejected" if not success
+                else "accepted" if captured else "unknown_shape"
             ),
             error_label=_server_error_label(data),
+            credentials_present=captured is not None,
         )
         if status == 0:
             return "error:network"
-        if not _is_success(status):
+        if not success:
             self.failed_codes += 1
             if self.failed_codes >= MAX_CODE_ATTEMPTS:
                 self.clear()
                 return "error:locked"
             return "error:rejected"
-        if token:
-            self.session_token = token
-        if not self.session_token:
-            # N-04 (FIX-PASS-002): same tokenless-success guard as
-            # confirm() — never mint without a session token.
+        if captured is None:
+            # N-04 (FIX-PASS-002): same credential-less-success
+            # guard as confirm() — never mint without credentials.
             self.clear()
             return "error:no_token"
+        self.credentials = captured
         return self._mint()
 
     # -- mint + verify + persist ----------------------------------------
@@ -692,9 +849,17 @@ class _Session:
     def _mint_inner(self) -> str:
         from musegadget import config, identity, muse_api
 
-        # N-04 (FIX-PASS-002): defense in depth — mint REQUIRES a
-        # nonempty session token as its bearer, whatever the caller.
-        if not self.session_token:
+        # N-04 (FIX-PASS-002), restated for this contract: defense
+        # in depth — mint REQUIRES captured credentials, whatever
+        # the caller. The candidates are tried in reference order
+        # (abra first, frl on a 401) as the mint Bearer.
+        candidates = []
+        if self.credentials:
+            for key in ("abra_access_token", "frl_access_token"):
+                value = self.credentials.get(key)
+                if value:
+                    candidates.append((key, value))
+        if not candidates:
             return "error:no_token"
 
         # FIX-PASS-004: record and log the staged-token state BEFORE
@@ -726,21 +891,41 @@ class _Session:
             return "error:cleanup"
         if not sdk_token:
             return "error:no_token"
-        node_id = identity.load_or_create().node_id
-        status, data = self.http.post(
-            "/device_token/mint",
-            {"device_id": node_id, "sdk_token": sdk_token},
-            bearer=self.session_token,
-        )
-        _diag(
-            "SIGNIN_RESPONSE", self.attempt_id,
-            step="mint",
-            outcome="accepted" if _is_success(status) else "rejected",
-            error_label=_server_error_label(data),
-        )
-        if status == 0:
-            return "error:network"
-        if not _is_success(status):
+        node_id = self.device_id or identity.load_or_create().node_id
+        # Reference candidate walk: abra first; a 401 means that
+        # credential is not the mint bearer, so fall through to
+        # frl. Any other non-2xx is terminal (the reference raises),
+        # a transport failure is error:network without burning the
+        # second candidate, and a 2xx goes to the shape gate below
+        # — a shape failure there is terminal too, exactly like the
+        # reference raising on a tokenless mint body.
+        data = None
+        for position, (key, candidate) in enumerate(candidates):
+            status, body = self.http.post(
+                "/device_token/mint",
+                {"device_id": node_id, "sdk_token": sdk_token},
+                bearer=candidate,
+            )
+            _diag(
+                "SIGNIN_RESPONSE", self.attempt_id,
+                step="mint",
+                outcome="accepted" if _is_success(status) else "rejected",
+                error_label=_server_error_label(body),
+                candidate="abra" if key == "abra_access_token" else "frl",
+            )
+            if status == 0:
+                return "error:network"
+            if status == 401 and position + 1 < len(candidates):
+                continue
+            if not _is_success(status):
+                return "error:rejected"
+            # Reference: the minted pair may arrive wrapped in a
+            # "payload" object; unwrap before the shape gate.
+            if isinstance(body.get("payload"), dict):
+                body = body["payload"]
+            data = body
+            break
+        if data is None:
             return "error:rejected"
 
         # C2-02: shape validation. Both tokens, device type, plausible

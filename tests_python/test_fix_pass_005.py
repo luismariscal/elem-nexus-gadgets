@@ -48,7 +48,13 @@ GOOD_MINT_201 = (
     },
 )
 
-SESSION_BODY = {"session_token": "s" * 32}
+# FIX-PASS-007: reference-contract bodies — the 2xx gate tests now
+# carry each step's required field (start: access_token; send_otp:
+# auth_state; confirm: abra/frl credentials), since a 2xx missing
+# its field is a fail-closed rejection under the current contract.
+TEMP_BODY = {"access_token": "t" * 40}
+AUTH_BODY = {"auth_state": "state-1"}
+SESSION_BODY = {"abra_access_token": "b" * 40}
 
 
 class SuccessGate2xxTest(unittest.TestCase):
@@ -67,7 +73,7 @@ class SuccessGate2xxTest(unittest.TestCase):
         muse_api.fetch_vms_with_status = self._real_fetch
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _script(self, start=(200, {}), send_otp=(200, {}),
+    def _script(self, start=(200, TEMP_BODY), send_otp=(200, AUTH_BODY),
                 confirm=(200, SESSION_BODY), mint=GOOD_MINT_201):
         return {
             "/auth/start": start,
@@ -89,26 +95,26 @@ class SuccessGate2xxTest(unittest.TestCase):
     # -- the regression itself --------------------------------------
 
     def test_start_201_proceeds_to_send_otp(self):
-        result = self._begin(self._script(start=(201, {})))
+        result = self._begin(self._script(start=(201, TEMP_BODY)))
         self.assertEqual(result, "otp_sent")
         self.assertEqual(
             self.session.http.calls, ["/auth/start", "/auth/send_otp"]
         )
 
     def test_send_otp_201_yields_otp_sent(self):
-        result = self._begin(self._script(send_otp=(201, {})))
+        result = self._begin(self._script(send_otp=(201, AUTH_BODY)))
         self.assertEqual(result, "otp_sent")
 
     def test_start_201_and_send_otp_201_both_accepted(self):
         result = self._begin(
-            self._script(start=(201, {}), send_otp=(201, {}))
+            self._script(start=(201, TEMP_BODY), send_otp=(201, AUTH_BODY))
         )
         self.assertEqual(result, "otp_sent")
 
     def test_signin_response_diag_reports_accepted_for_201(self):
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            result = self._begin(self._script(start=(201, {})))
+            result = self._begin(self._script(start=(201, TEMP_BODY)))
         self.assertEqual(result, "otp_sent")
         out = buf.getvalue()
         self.assertIn("event=SIGNIN_RESPONSE", out)
@@ -122,7 +128,7 @@ class SuccessGate2xxTest(unittest.TestCase):
         result = self._begin(self._script(start=(403, {})))
         self.assertEqual(result, "error:rejected")
         self.assertIsNone(self.session.contact)
-        self.assertIsNone(self.session.session_token)
+        self.assertIsNone(self.session.temp_token)
         # send_otp must never be attempted after a rejected start.
         self.assertEqual(self.session.http.calls, ["/auth/start"])
 
@@ -176,9 +182,10 @@ class SuccessGate2xxTest(unittest.TestCase):
         )
         self.assertIsNone(pairing.load_pairing_record(self.state_dir))
 
-    def test_confirm_201_without_session_token_is_no_token(self):
-        # N-04 guard intact at 2xx: a success-shaped response with no
-        # session token is a protocol error, never a mint opportunity.
+    def test_confirm_201_without_credentials_is_no_token(self):
+        # N-04 guard intact at 2xx (FIX-PASS-007 restatement): a
+        # success-shaped confirm with no abra/frl credentials is a
+        # protocol error, never a mint opportunity.
         self._stage()
         script = self._script(confirm=(201, {}))
         self.assertEqual(self._begin(script), "otp_sent")
@@ -192,7 +199,11 @@ class SuccessGate2xxTest(unittest.TestCase):
     def test_two_factor_send_and_confirm_201_pair(self):
         self._stage()
         script = self._script(
-            confirm=(201, dict(SESSION_BODY, two_factor_required=True))
+            confirm=(201, {
+                "two_factor_required": True,
+                "two_factor_methods": [{"method_id": "sms"}],
+                "two_factor_state": "tf-state",
+            })
         )
         script["/auth/two_factor/send_code"] = (201, {})
         script["/auth/two_factor"] = (201, SESSION_BODY)

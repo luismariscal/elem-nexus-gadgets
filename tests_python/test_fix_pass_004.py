@@ -50,7 +50,11 @@ GOOD_MINT = (
 CONTACT = "person@example.com"
 CODE = "123456"
 STAGED_TOKEN = "mgst_" + "T" * 43
-SESSION_TOKEN = "s" * 32
+# FIX-PASS-007: reference-contract session values — start's temp
+# token, send_otp's auth_state, confirm's captured credential.
+TEMP_TOKEN = "t" * 40
+AUTH_STATE = "state-1"
+ABRA_TOKEN = "b" * 40
 
 
 class FakeResponse:
@@ -98,11 +102,12 @@ class SigninDiagnosticsTest(unittest.TestCase):
         muse_api.fetch_vms_with_status = self._real_fetch
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _script(self, mint=GOOD_MINT, confirm=None, send_otp=(200, {})):
+    def _script(self, mint=GOOD_MINT, confirm=None,
+                send_otp=(200, {"auth_state": AUTH_STATE})):
         return {
-            "/auth/start": (200, {}),
+            "/auth/start": (200, {"access_token": TEMP_TOKEN}),
             "/auth/send_otp": send_otp,
-            "/auth/confirm_otp": confirm or (200, {"session_token": SESSION_TOKEN}),
+            "/auth/confirm_otp": confirm or (200, {"abra_access_token": ABRA_TOKEN}),
             "/device_token/mint": mint,
         }
 
@@ -197,7 +202,8 @@ class SigninDiagnosticsTest(unittest.TestCase):
         self.assertIn("session_present=true", out)
         self.assertIn("code_present=true", out)
         self.assertIn("code_len=6", out)
-        for secret in (CODE, CONTACT, STAGED_TOKEN, SESSION_TOKEN, "a" * 40):
+        for secret in (CODE, CONTACT, STAGED_TOKEN, TEMP_TOKEN,
+                       AUTH_STATE, ABRA_TOKEN, "a" * 40):
             self.assertNotIn(secret, out)
 
     def test_confirm_without_session_logs_no_session(self):

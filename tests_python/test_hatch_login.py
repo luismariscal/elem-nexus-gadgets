@@ -54,10 +54,14 @@ class HatchLoginTest(unittest.TestCase):
         muse_api.fetch_vms_with_status = self._real_fetch
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def _script(self, mint=GOOD_MINT, confirm=(200, {"session_token": "s" * 32})):
+    def _script(self, mint=GOOD_MINT,
+                confirm=(200, {"abra_access_token": "b" * 40})):
+        # FIX-PASS-007: reference-contract shapes — start issues the
+        # temp token under access_token, send_otp answers with an
+        # auth_state, confirm captures abra/frl credentials.
         return {
-            "/auth/start": (200, {}),
-            "/auth/send_otp": (200, {}),
+            "/auth/start": (200, {"access_token": "t" * 40}),
+            "/auth/send_otp": (200, {"auth_state": "state-1"}),
             "/auth/confirm_otp": confirm,
             "/device_token/mint": mint,
         }
@@ -83,7 +87,9 @@ class HatchLoginTest(unittest.TestCase):
         self.assertEqual(record["token_type"], "device")
         self.assertFalse(pairing.staged_token_present(self.state_dir))
         self.assertIsNone(self.session.contact)
-        self.assertIsNone(self.session.session_token)
+        self.assertIsNone(self.session.temp_token)
+        self.assertIsNone(self.session.auth_state)
+        self.assertIsNone(self.session.credentials)
 
     def test_mint_with_user_token_type_is_rejected_without_write(self):
         self._stage()

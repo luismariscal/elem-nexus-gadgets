@@ -235,9 +235,12 @@ class TokenlessConfirmationTest(unittest.TestCase):
     def test_tokenless_success_shaped_confirm_never_mints(self):
         self.session.http = _FakeHttp(
             {
-                "/auth/start": (200, {}),
-                "/auth/send_otp": (200, {}),
-                # Success-shaped but carries NO session token.
+                # FIX-PASS-007: reference shapes up to the step under
+                # test — start issues a temp token, send_otp an
+                # auth_state; the confirm body is the defective one.
+                "/auth/start": (200, {"access_token": "t" * 40}),
+                "/auth/send_otp": (200, {"auth_state": "state-1"}),
+                # Success-shaped but carries NO abra/frl credentials.
                 "/auth/confirm_otp": (200, {}),
                 "/device_token/mint": (
                     200,
