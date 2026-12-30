@@ -41,6 +41,10 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
+import socket
+import ssl
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -69,6 +73,145 @@ PAIRING_KEYS = (
 _SESSION_KEYS = ("session_token", "access_token", "abra_access_token", "frl_access_token", "token")
 
 
+# ---------------------------------------------------------------------------
+# FIX-PASS-004: label-only sign-in diagnostics.
+#
+# Before this pass the sign-in layer logged NOTHING, so a failed send
+# was indistinguishable from throttling, a network error, or a client
+# side early return. These events close that gap under the same rule
+# as the rest of the overlay (Spec C1): every line is built ONLY from
+# internal constant labels, integers, booleans, and a validated random
+# attempt id. Contact values, codes, token values, URLs, response
+# bodies, exception messages, and tracebacks are never passed here.
+# Lines go to stderr with the fixed "ElemSignin: " prefix; Chaquopy
+# routes Python stderr to logcat (tag python.stderr), as the service
+# heartbeat already proves.
+#
+# This deliberately does NOT reuse elemlaunch.env.log_event: that
+# sink's field allowlist (outcome/reason/count/duration_ms/command/
+# state) cannot carry this schema's fields. The sanitizer below is
+# the guard instead — a value that is not an int, a bool, or a short
+# safe-token string is dropped, never rendered.
+# ---------------------------------------------------------------------------
+
+_SAFE_LABEL = re.compile(r"[A-Za-z0-9_.\-]{1,48}\Z")
+_ATTEMPT_ID_SHAPE = re.compile(r"[A-Za-z0-9_\-]{1,32}\Z")
+
+# Endpoint paths are internal constants; only these short labels are
+# ever logged, never the URL itself.
+_ENDPOINT_LABELS = {
+    "/auth/start": "start",
+    "/auth/send_otp": "send_otp",
+    "/auth/confirm_otp": "confirm_otp",
+    "/auth/two_factor/send_code": "two_factor_send",
+    "/auth/two_factor": "two_factor",
+    "/device_token/mint": "mint",
+}
+
+# The only server-supplied strings that may be logged: an `error` /
+# `code` field from an auth response is emitted only when it is
+# exactly one of these known labels.
+_SERVER_ERROR_LABELS = frozenset({
+    "rate_limited",
+    "too_many_attempts",
+    "too_many_requests",
+    "invalid_request",
+    "invalid_code",
+    "code_expired",
+    "unauthorized",
+    "forbidden",
+    "not_found",
+    "conflict",
+    "server_error",
+    "service_unavailable",
+})
+
+
+def _new_attempt_id() -> str:
+    """Random per-flow correlation id. Carries no user data."""
+    return secrets.token_hex(4)
+
+
+def _valid_attempt_id(value) -> str | None:
+    if isinstance(value, str) and _ATTEMPT_ID_SHAPE.fullmatch(value):
+        return value
+    return None
+
+
+def _diag(event: str, attempt_id: str | None = None, **fields) -> None:
+    """Emit one label-only diagnostic line. Never raises."""
+    try:
+        parts = ["ElemSignin:", f"event={event}"]
+        aid = _valid_attempt_id(attempt_id)
+        if aid is not None:
+            parts.append(f"attempt_id={aid}")
+        for key in sorted(fields):
+            value = fields[key]
+            if isinstance(value, bool):
+                rendered = "true" if value else "false"
+            elif isinstance(value, int):
+                rendered = str(value)
+            elif isinstance(value, str) and _SAFE_LABEL.fullmatch(value):
+                rendered = value
+            else:
+                continue  # Unrenderable value: drop the field entirely.
+            parts.append(f"{key}={rendered}")
+        print(" ".join(parts), file=sys.stderr, flush=True)
+    except Exception:
+        pass  # Diagnostics must never break the flow they observe.
+
+
+def _server_error_label(data: dict) -> str:
+    """Allowlisted server error label from a response body, or 'none'.
+    The body itself is never logged — only the matched label."""
+    if isinstance(data, dict):
+        for key in ("error", "code", "error_code"):
+            value = data.get(key)
+            if isinstance(value, str) and value in _SERVER_ERROR_LABELS:
+                return value
+    return "none"
+
+
+def _http_outcome(status: int, exc_kind: str | None) -> str:
+    if status == 0:
+        return exc_kind or "io"
+    if status == 429:
+        return "http_429"
+    if 200 <= status < 300:
+        return "http_2xx"
+    if 400 <= status < 500:
+        return "http_4xx"
+    if 500 <= status < 600:
+        return "http_5xx"
+    return "http_other"
+
+
+def _exc_kind(err: BaseException) -> str:
+    """Exception CLASS only, bucketed — never the message."""
+    reason = err.reason if isinstance(err, urllib.error.URLError) else err
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(reason, ssl.SSLError):
+        return "tls"
+    if isinstance(reason, (TimeoutError, socket.timeout)):
+        return "timeout"
+    return "io"
+
+
+def _retry_after_s(headers) -> int | None:
+    """Retry-After as integer seconds only; HTTP-date forms and
+    implausible values are dropped rather than logged raw."""
+    try:
+        raw = headers.get("Retry-After") if headers is not None else None
+    except Exception:
+        return None
+    if isinstance(raw, int) and 0 <= raw <= 86400:
+        return raw
+    if isinstance(raw, str) and raw.isdigit() and int(raw) <= 86400:
+        return int(raw)
+    return None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Redirects are refused outright: the auth API answers directly,
     and a redirect would take credentials to an unvalidated host."""
@@ -78,10 +221,38 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class _Http:
+    def __init__(self) -> None:
+        # Set by the owning _Session so HTTP events join the flow's
+        # attempt id. Never a credential.
+        self.attempt_id: str | None = None
+
     def post(self, path: str, body: dict, bearer: str | None = None):
         """Returns (status, dict). status 0 means no response arrived.
         Bodies are bounded and must be JSON objects; a non-JSON or
-        oversize body yields (status, {}) and fails shape checks."""
+        oversize body yields (status, {}) and fails shape checks.
+
+        FIX-PASS-004: emits SIGNIN_HTTP_START / SIGNIN_HTTP_END around
+        the exchange. Instrumentation only — request shape, endpoint,
+        and the return contract are unchanged."""
+        label = _ENDPOINT_LABELS.get(path, "other")
+        _diag("SIGNIN_HTTP_START", self.attempt_id, endpoint=label)
+        started = time.monotonic()
+        status, data, exc_kind, retry_after_s = self._exchange(path, body, bearer)
+        fields = {
+            "endpoint": label,
+            "outcome": _http_outcome(status, exc_kind),
+            "status_code": status,
+            "latency_ms": int((time.monotonic() - started) * 1000),
+        }
+        if retry_after_s is not None:
+            fields["retry_after_s"] = retry_after_s
+        _diag("SIGNIN_HTTP_END", self.attempt_id, **fields)
+        return status, data
+
+    def _exchange(self, path: str, body: dict, bearer: str | None = None):
+        """The exchange itself. Returns (status, dict, exc_kind,
+        retry_after_s); exc_kind classifies a no-response failure by
+        exception class only."""
         request = urllib.request.Request(
             API_BASE + path,
             data=json.dumps(body).encode("utf-8"),
@@ -95,14 +266,17 @@ class _Http:
         opener = urllib.request.build_opener(_NoRedirect())
         try:
             with opener.open(request, timeout=30) as response:
-                return response.status, self._read(response)
+                return response.status, self._read(response), None, _retry_after_s(
+                    response.headers
+                )
         except urllib.error.HTTPError as err:
+            retry = _retry_after_s(err.headers)
             try:
-                return err.code, self._read(err)
+                return err.code, self._read(err), None, retry
             except Exception:
-                return err.code, {}
-        except Exception:
-            return 0, {}
+                return err.code, {}, None, retry
+        except Exception as err:
+            return 0, {}, _exc_kind(err), None
 
     @staticmethod
     def _read(response) -> dict:
@@ -164,6 +338,26 @@ def _validated_endpoints(data: dict) -> tuple[str, str, str]:
     return api_url, api_url_v2, noise_host
 
 
+def _confirm_end_outcome(result: str, session_present: bool, mint_token_state):
+    """Map a confirm-path result string onto the SIGNIN_CONFIRM_END
+    outcome vocabulary. `detail` carries the flow's own error kind so
+    nothing is lost where the vocabularies don't line up."""
+    if result == "paired":
+        return "minted", "ok"
+    if not session_present:
+        return "no_session", "no_session"
+    if result == "error:no_token" and mint_token_state == "expired":
+        return "token_expired", "token_expired"
+    if result == "error:rejected":
+        return "bad_code", "rejected"
+    if result == "error:locked":
+        return "bad_code", "locked"
+    kind = result.split(":", 1)[1] if result.startswith("error:") else "internal"
+    if not _SAFE_LABEL.fullmatch(kind):
+        kind = "internal"
+    return "http_error", kind
+
+
 class _Session:
     def __init__(self, state_dir: str) -> None:
         self.state_dir = state_dir
@@ -171,6 +365,14 @@ class _Session:
         self.contact: str | None = None
         self.session_token: str | None = None
         self.failed_codes = 0
+        # FIX-PASS-004 diagnostics state: a random attempt id and the
+        # begin() timestamp join the send->confirm events of one flow;
+        # _mint_token_state records what the mint-time token check
+        # found (ok/absent/expired) so SIGNIN_CONFIRM_END can name it
+        # after _mint has already consumed (and wiped) the staging.
+        self.attempt_id: str | None = None
+        self.created_at: float | None = None
+        self._mint_token_state: str | None = None
 
     def clear(self) -> None:
         """C2-04: no session/contact state survives begin, success, or
@@ -178,22 +380,80 @@ class _Session:
         self.contact = None
         self.session_token = None
         self.failed_codes = 0
+        self.attempt_id = None
+        self.created_at = None
+
+    # -- diagnostics helpers (FIX-PASS-004) ------------------------------
+
+    def _token_diag(self) -> tuple[bool, float | None]:
+        """(staged token present, staged age in seconds) — presence
+        and age only, never the value."""
+        present = pairing_mod.staged_token_present(self.state_dir)
+        age = pairing_mod.staged_token_age_s(self.state_dir)
+        return present, age
+
+    @staticmethod
+    def _age_field(age: float | None) -> int:
+        return int(age) if age is not None else -1
+
+    def _adopt_attempt(self, attempt_id) -> str:
+        """The session's own attempt id (set by begin) is
+        authoritative; a caller-supplied id is adopted only when the
+        session has none, and a fresh one is minted as a last resort."""
+        attempt = (
+            self.attempt_id
+            or _valid_attempt_id(attempt_id)
+            or _new_attempt_id()
+        )
+        self.http.attempt_id = attempt
+        return attempt
 
     # -- steps ---------------------------------------------------------
 
-    def begin(self, contact: str) -> str:
+    def begin(self, contact: str, attempt_id: str | None = None) -> str:
         self.clear()
-        if not isinstance(contact, str) or not (3 <= len(contact.strip()) <= 320):
+        self.attempt_id = _valid_attempt_id(attempt_id) or _new_attempt_id()
+        self.created_at = time.time()
+        self.http.attempt_id = self.attempt_id
+        # SIGNIN_VALIDATION: every early return is logged, especially
+        # the validation failures that used to be silent.
+        token_present, token_age = self._token_diag()
+        email_present = isinstance(contact, str) and bool(contact.strip())
+        if not email_present:
+            validation = "empty"
+        elif not (3 <= len(contact.strip()) <= 320):
+            validation = "malformed"
+        else:
+            validation = "ok"
+        _diag(
+            "SIGNIN_VALIDATION", self.attempt_id,
+            step="begin", outcome=validation,
+            email_present=email_present, token_present=token_present,
+            token_age_s=self._age_field(token_age),
+        )
+        if validation != "ok":
             return "error:rejected"
         self.contact = contact.strip()
-        status, _ = self.http.post("/auth/start", {"contact": self.contact})
+        status, data = self.http.post("/auth/start", {"contact": self.contact})
+        _diag(
+            "SIGNIN_RESPONSE", self.attempt_id,
+            step="start",
+            outcome="accepted" if status == 200 else "rejected",
+            error_label=_server_error_label(data),
+        )
         if status == 0:
             self.clear()
             return "error:network"
         if status != 200:
             self.clear()
             return "error:rejected"
-        status, _ = self.http.post("/auth/send_otp", {"contact": self.contact})
+        status, data = self.http.post("/auth/send_otp", {"contact": self.contact})
+        _diag(
+            "SIGNIN_RESPONSE", self.attempt_id,
+            step="send_otp",
+            outcome="accepted" if status == 200 else "rejected",
+            error_label=_server_error_label(data),
+        )
         if status == 0:
             self.clear()
             return "error:network"
@@ -202,7 +462,32 @@ class _Session:
             return "error:rejected"
         return "otp_sent"
 
-    def confirm(self, code: str) -> str:
+    def confirm(self, code: str, attempt_id: str | None = None) -> str:
+        attempt = self._adopt_attempt(attempt_id)
+        session_present = self.contact is not None
+        session_age_s = (
+            int(time.time() - self.created_at)
+            if self.created_at is not None else -1
+        )
+        token_present, token_age = self._token_diag()
+        code_present = isinstance(code, str) and bool(code.strip())
+        code_len = len(code.strip()) if isinstance(code, str) else 0
+        self._mint_token_state = None
+        result = self._confirm_inner(code)
+        outcome, detail = _confirm_end_outcome(
+            result, session_present, self._mint_token_state
+        )
+        _diag(
+            "SIGNIN_CONFIRM_END", attempt,
+            step="confirm", outcome=outcome, detail=detail,
+            session_present=session_present, session_age_s=session_age_s,
+            token_present=token_present,
+            token_age_s=self._age_field(token_age),
+            code_present=code_present, code_len=code_len,
+        )
+        return result
+
+    def _confirm_inner(self, code: str) -> str:
         if self.contact is None:
             return "error:rejected"
         if self.failed_codes >= MAX_CODE_ATTEMPTS:
@@ -212,6 +497,16 @@ class _Session:
             return "error:rejected"
         body = {"code": code.strip(), "contact": self.contact}
         status, data = self.http.post("/auth/confirm_otp", body)
+        token = _first_token(data, _SESSION_KEYS) if status == 200 else None
+        _diag(
+            "SIGNIN_RESPONSE", self.attempt_id,
+            step="confirm_otp",
+            outcome=(
+                "rejected" if status != 200
+                else "accepted" if token else "unknown_shape"
+            ),
+            error_label=_server_error_label(data),
+        )
         if status == 0:
             return "error:network"
         if status != 200:
@@ -220,7 +515,6 @@ class _Session:
                 self.clear()
                 return "error:locked"
             return "error:rejected"
-        token = _first_token(data, _SESSION_KEYS)
         if token:
             self.session_token = token
         if not self.session_token:
@@ -233,13 +527,20 @@ class _Session:
             return "two_factor_required"
         return self._mint()
 
-    def send_two_factor(self, index: int) -> str:
+    def send_two_factor(self, index: int, attempt_id: str | None = None) -> str:
+        self._adopt_attempt(attempt_id)
         if self.session_token is None:
             return "error:rejected"
         if not isinstance(index, int) or isinstance(index, bool) or not (0 <= index <= 16):
             return "error:rejected"
-        status, _ = self.http.post(
+        status, data = self.http.post(
             "/auth/two_factor/send_code", {"index": index}, bearer=self.session_token
+        )
+        _diag(
+            "SIGNIN_RESPONSE", self.attempt_id,
+            step="two_factor_send",
+            outcome="accepted" if status == 200 else "rejected",
+            error_label=_server_error_label(data),
         )
         if status == 0:
             return "error:network"
@@ -247,7 +548,32 @@ class _Session:
             return "error:rejected"
         return "otp_sent"
 
-    def finish_two_factor(self, code: str) -> str:
+    def finish_two_factor(self, code: str, attempt_id: str | None = None) -> str:
+        attempt = self._adopt_attempt(attempt_id)
+        session_present = self.session_token is not None
+        session_age_s = (
+            int(time.time() - self.created_at)
+            if self.created_at is not None else -1
+        )
+        token_present, token_age = self._token_diag()
+        code_present = isinstance(code, str) and bool(code.strip())
+        code_len = len(code.strip()) if isinstance(code, str) else 0
+        self._mint_token_state = None
+        result = self._finish_two_factor_inner(code)
+        outcome, detail = _confirm_end_outcome(
+            result, session_present, self._mint_token_state
+        )
+        _diag(
+            "SIGNIN_CONFIRM_END", attempt,
+            step="two_factor", outcome=outcome, detail=detail,
+            session_present=session_present, session_age_s=session_age_s,
+            token_present=token_present,
+            token_age_s=self._age_field(token_age),
+            code_present=code_present, code_len=code_len,
+        )
+        return result
+
+    def _finish_two_factor_inner(self, code: str) -> str:
         if self.session_token is None:
             return "error:rejected"
         if self.failed_codes >= MAX_CODE_ATTEMPTS:
@@ -258,6 +584,16 @@ class _Session:
         status, data = self.http.post(
             "/auth/two_factor", {"code": code.strip()}, bearer=self.session_token
         )
+        token = _first_token(data, _SESSION_KEYS) if status == 200 else None
+        _diag(
+            "SIGNIN_RESPONSE", self.attempt_id,
+            step="two_factor",
+            outcome=(
+                "rejected" if status != 200
+                else "accepted" if token else "unknown_shape"
+            ),
+            error_label=_server_error_label(data),
+        )
         if status == 0:
             return "error:network"
         if status != 200:
@@ -266,7 +602,6 @@ class _Session:
                 self.clear()
                 return "error:locked"
             return "error:rejected"
-        token = _first_token(data, _SESSION_KEYS)
         if token:
             self.session_token = token
         if not self.session_token:
@@ -293,6 +628,27 @@ class _Session:
         if not self.session_token:
             return "error:no_token"
 
+        # FIX-PASS-004: record and log the staged-token state BEFORE
+        # the consume-once read wipes it, so a no_token outcome can
+        # be told apart (absent vs expired) afterwards.
+        token_present, token_age = self._token_diag()
+        if not token_present:
+            self._mint_token_state = "absent"
+            mint_validation = "no_token"
+        elif token_age is not None and token_age > pairing_mod.STAGING_MAX_AGE_S:
+            self._mint_token_state = "expired"
+            mint_validation = "token_expired"
+        else:
+            self._mint_token_state = "ok"
+            mint_validation = "ok"
+        _diag(
+            "SIGNIN_VALIDATION", self.attempt_id,
+            step="mint", outcome=mint_validation,
+            email_present=self.contact is not None,
+            token_present=token_present,
+            token_age_s=self._age_field(token_age),
+        )
+
         # Consume-once read: checks the 15-minute expiry and wipes
         # staging with verification (B-02). If the wipe could not be
         # verified, fail closed rather than mint with a lingering token.
@@ -306,6 +662,12 @@ class _Session:
             "/device_token/mint",
             {"device_id": node_id, "sdk_token": sdk_token},
             bearer=self.session_token,
+        )
+        _diag(
+            "SIGNIN_RESPONSE", self.attempt_id,
+            step="mint",
+            outcome="accepted" if status == 200 else "rejected",
+            error_label=_server_error_label(data),
         )
         if status == 0:
             return "error:network"
@@ -385,31 +747,44 @@ def _session(state_dir: str) -> _Session:
     return session
 
 
-def _guarded(fn) -> str:
-    """C2-05: no exception escapes the status-only API."""
+def _guarded(fn, stage: str) -> str:
+    """C2-05: no exception escapes the status-only API. FIX-PASS-004:
+    the escape is logged with stage + exception CLASS only — never
+    the message or traceback."""
     try:
         return fn()
-    except Exception:
+    except Exception as err:
+        _diag("SIGNIN_EXCEPTION", None, stage=stage, exc=type(err).__name__)
         return "error:internal"
 
 
 # -- entry points called from Kotlin (state_dir first) -------------------
+#
+# The trailing attempt_id is optional (FIX-PASS-004): Kotlin mints one
+# per send->confirm flow so its UI events and these Python events
+# share an id. Python's session-owned id wins when one exists.
 
 
-def begin_sign_in(state_dir: str, contact: str) -> str:
+def begin_sign_in(state_dir: str, contact: str, attempt_id: str | None = None) -> str:
     from elemlaunch import env
 
     env.setup(state_dir)
-    return _guarded(lambda: _session(state_dir).begin(contact))
+    return _guarded(lambda: _session(state_dir).begin(contact, attempt_id), "begin")
 
 
-def submit_code(state_dir: str, code: str) -> str:
-    return _guarded(lambda: _session(state_dir).confirm(code))
+def submit_code(state_dir: str, code: str, attempt_id: str | None = None) -> str:
+    return _guarded(lambda: _session(state_dir).confirm(code, attempt_id), "confirm")
 
 
-def send_two_factor(state_dir: str, index: int) -> str:
-    return _guarded(lambda: _session(state_dir).send_two_factor(index))
+def send_two_factor(state_dir: str, index: int, attempt_id: str | None = None) -> str:
+    return _guarded(
+        lambda: _session(state_dir).send_two_factor(index, attempt_id),
+        "two_factor_send",
+    )
 
 
-def finish_two_factor(state_dir: str, code: str) -> str:
-    return _guarded(lambda: _session(state_dir).finish_two_factor(code))
+def finish_two_factor(state_dir: str, code: str, attempt_id: str | None = None) -> str:
+    return _guarded(
+        lambda: _session(state_dir).finish_two_factor(code, attempt_id),
+        "two_factor_confirm",
+    )

@@ -19,7 +19,13 @@ object SafeLogger {
         COMMAND_RECEIVED, COMMAND_COMPLETED, COMMAND_REFUSED,
         LAUNCH_RESULT, PAIRING_STATE, PLACES_CHANGED,
         SETTINGS_CHANGED, BOOT_RECOVERY, CRASH_QUEUED,
-        TRANSPORT_STATE, ONBOARDING
+        TRANSPORT_STATE, ONBOARDING,
+        // FIX-PASS-004 sign-in diagnostics: UI taps, the bridge entry,
+        // status-line writes, and app start. The Python layer emits
+        // the matching SIGNIN_* events (ElemSignin lines); the random
+        // per-flow attempt id joins the two sides.
+        UI_SEND_TAP, UI_CONFIRM_TAP, BRIDGE_SEND_ENTERED,
+        UI_STATUS_SET, APP_START
     }
 
     private val SAFE_TOKEN = Regex("[A-Za-z0-9_.-]{1,64}")
@@ -36,13 +42,19 @@ object SafeLogger {
         outcome: String? = null,
         reason: String? = null,
         count: Int? = null,
-        durationMs: Long? = null
+        durationMs: Long? = null,
+        attemptId: String? = null
     ) {
         val sb = StringBuilder("event=").append(event.name)
         if (outcome != null) sb.append(" outcome=").append(safe(outcome))
         if (reason != null) sb.append(" reason=").append(safe(reason))
         if (count != null) sb.append(" count=").append(count)
         if (durationMs != null) sb.append(" duration_ms=").append(durationMs)
+        // A random per-flow correlation id (FIX-PASS-004): hex only,
+        // minted by the UI per send->confirm flow. It is validated
+        // through the same safe-token check as every other field, so
+        // nothing free-form can ride along.
+        if (attemptId != null) sb.append(" attempt_id=").append(safe(attemptId))
         Log.i(TAG, sb.toString())
     }
 

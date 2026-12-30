@@ -42,6 +42,16 @@ class OnboardingActivity : Activity() {
     private lateinit var pairingStatus: TextView
     private lateinit var grantsColumn: LinearLayout
 
+    // FIX-PASS-004: the pairing status line is owned by
+    // PairingStatusState — an action's result text persists across
+    // resumes until the next action or a real pairing-state change
+    // (previously renderPairingStatus overwrote it in the same
+    // instant it was set). currentAttemptId joins this UI's events
+    // to the Python layer's ElemSignin events for one flow.
+    private val statusState = PairingStatusState()
+    private var currentAttemptId: String? = null
+    private var displayedStatus: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Token/contact/code screens never appear in screenshots or
@@ -64,7 +74,7 @@ class OnboardingActivity : Activity() {
     override fun onResume() {
         super.onResume()
         renderGrants()
-        renderPairingStatus()
+        renderPairingStatus("resume")
     }
 
     override fun onDestroy() {
@@ -167,10 +177,16 @@ class OnboardingActivity : Activity() {
             } finally {
                 tokenField.text.clear()
             }
-            pairingStatus.text = if (saved) {
-                "Token saved on this device. Now sign in below."
+            if (saved) {
+                applyActionStatus(
+                    "Token saved on this device. Now sign in below.",
+                    "token_saved", "default"
+                )
             } else {
-                "That token looks empty or too long — try again."
+                applyActionStatus(
+                    "That token looks empty or too long — try again.",
+                    "token_rejected", "default"
+                )
             }
         })
         column.addView(cardView)
@@ -185,12 +201,31 @@ class OnboardingActivity : Activity() {
         val contactField = Ui.field(this, "Email or phone")
         signInCard.addView(contactField)
         signInCard.addView(Ui.button(this, "Send sign-in code") {
+            val attemptId = newAttemptId()
+            currentAttemptId = attemptId
             val contact = contactField.text.toString().trim()
-            if (contact.isEmpty()) return@button
-            runPython("Signing in…") {
+            SafeLogger.event(
+                SafeLogger.Event.UI_SEND_TAP,
+                outcome = if (contact.isEmpty()) "empty" else "entered",
+                attemptId = attemptId
+            )
+            if (contact.isEmpty()) {
+                // FIX-PASS-004: an empty field used to return silently
+                // — no status, no log, no network — indistinguishable
+                // from a server that never replied. It now says so.
+                applyActionStatus(
+                    "Enter your email or phone first, then tap Send.",
+                    "empty_contact", "send"
+                )
+                return@button
+            }
+            SafeLogger.event(
+                SafeLogger.Event.BRIDGE_SEND_ENTERED, attemptId = attemptId
+            )
+            runPython("Signing in…", "working", "send") {
                 PyCall.callString(
                     "elemlaunch.hatch_login", "begin_sign_in",
-                    stateDir(), contact
+                    stateDir(), contact, attemptId
                 )
             }
         })
@@ -198,19 +233,30 @@ class OnboardingActivity : Activity() {
         signInCard.addView(codeField)
         signInCard.addView(Ui.button(this, "Confirm code") {
             val code = codeField.text.toString().trim()
-            if (code.isEmpty()) return@button
+            SafeLogger.event(
+                SafeLogger.Event.UI_CONFIRM_TAP,
+                outcome = if (code.isEmpty()) "empty" else "entered",
+                attemptId = currentAttemptId
+            )
+            if (code.isEmpty()) {
+                applyActionStatus(
+                    "Enter the sign-in code first, then tap Confirm.",
+                    "empty_code", "confirm"
+                )
+                return@button
+            }
             codeField.text.clear()
-            runPython("Confirming…") {
+            runPython("Confirming…", "working", "confirm") {
                 PyCall.callString(
                     "elemlaunch.hatch_login", "submit_code",
-                    stateDir(), code
+                    stateDir(), code, currentAttemptId ?: ""
                 )
             }
         })
         val twoFactorField = Ui.field(this, "Two-factor code (if asked)")
         signInCard.addView(twoFactorField)
         signInCard.addView(Ui.button(this, "Send two-factor code") {
-            runPython("Sending two-factor code…") {
+            runPython("Sending two-factor code…", "working", "send") {
                 PyCall.callString(
                     "elemlaunch.hatch_login", "send_two_factor", stateDir(), 0
                 )
@@ -218,12 +264,18 @@ class OnboardingActivity : Activity() {
         })
         signInCard.addView(Ui.button(this, "Confirm two-factor code") {
             val code = twoFactorField.text.toString().trim()
-            if (code.isEmpty()) return@button
+            if (code.isEmpty()) {
+                applyActionStatus(
+                    "Enter the two-factor code first, then tap Confirm.",
+                    "empty_code", "confirm"
+                )
+                return@button
+            }
             twoFactorField.text.clear()
-            runPython("Confirming…") {
+            runPython("Confirming…", "working", "confirm") {
                 PyCall.callString(
                     "elemlaunch.hatch_login", "finish_two_factor",
-                    stateDir(), code
+                    stateDir(), code, currentAttemptId ?: ""
                 )
             }
         })
@@ -261,8 +313,10 @@ class OnboardingActivity : Activity() {
                 val ready = started == true || started?.toString() == "true"
                 if (!ready) {
                     runOnUiThread {
-                        pairingStatus.text =
-                            "Bluetooth pairing could not start — the SDK token may be missing. Use sign-in above, or save the token first."
+                        applyActionStatus(
+                            "Bluetooth pairing could not start — the SDK token may be missing. Use sign-in above, or save the token first.",
+                            "ble_unavailable", "default"
+                        )
                     }
                     return@execute
                 }
@@ -280,19 +334,49 @@ class OnboardingActivity : Activity() {
         column.addView(bleCard)
     }
 
-    private fun renderPairingStatus() {
+    /**
+     * FIX-PASS-004 status ownership. [applyActionStatus] is how an
+     * action reports its result: the text is recorded as the status
+     * override (so resumes re-display IT, not the default) and shown
+     * immediately. [renderPairingStatus] only reconciles the line
+     * with the REAL pairing state — it shows the paired text (and
+     * starts the session) when actually paired, and otherwise shows
+     * whatever PairingStatusState resolves, which is the last
+     * action's result until a real state change clears it.
+     */
+    private fun applyActionStatus(text: String, label: String, source: String) {
+        statusState.onActionResult(text, label)
+        showStatus(text, label, source)
+    }
+
+    private fun showStatus(text: String, label: String, source: String) {
+        if (displayedStatus == text) return
+        displayedStatus = text
+        if (::pairingStatus.isInitialized) pairingStatus.text = text
+        SafeLogger.event(
+            SafeLogger.Event.UI_STATUS_SET,
+            outcome = label, reason = source, attemptId = currentAttemptId
+        )
+    }
+
+    private fun renderPairingStatus(source: String) {
         if (!::pairingStatus.isInitialized) return
         val paired = PairingManager.isPaired(this)
-        pairingStatus.text = if (paired) {
-            "Paired. The session starts automatically."
-        } else {
-            "Not paired yet."
-        }
+        val text = statusState.resolve(paired)
         if (paired) {
             SettingsStore.setPairedHint(this, true)
             SessionService.start(this)
         }
+        val label = when {
+            paired -> "paired"
+            statusState.overrideLabel != null -> statusState.overrideLabel
+            else -> "not_paired"
+        }
+        showStatus(text, label ?: "not_paired", source)
     }
+
+    private fun newAttemptId(): String =
+        java.util.UUID.randomUUID().toString().substring(0, 8)
 
     // ---------------------------------------------------------------
     // 4. Places review
@@ -364,26 +448,52 @@ class OnboardingActivity : Activity() {
         PyCall.call("elemlaunch.env", "setup", stateDir())
     }
 
-    private fun runPython(workingText: String, block: () -> String) {
-        pairingStatus.text = workingText
+    private fun runPython(
+        workingText: String,
+        workingLabel: String,
+        source: String,
+        block: () -> String
+    ) {
+        applyActionStatus(workingText, workingLabel, source)
         io.execute {
             val result = runCatching {
                 ensurePython()
                 block()
             }.getOrElse { "error:network" }
             runOnUiThread {
-                pairingStatus.text = describePairingResult(result)
-                renderPairingStatus()
+                val (text, label) = describePairingResult(result)
+                // The result is recorded as the status override FIRST;
+                // the render that follows reconciles with the real
+                // pairing state and can no longer erase it
+                // (FIX-PASS-004 — this ordering was the proven bug).
+                applyActionStatus(text, label, source)
+                renderPairingStatus(source)
             }
         }
     }
 
-    private fun describePairingResult(result: String): String = when {
-        result == "otp_sent" -> "Code sent. Enter it below."
-        result == "two_factor_required" -> "Your account asked for a second factor — use the two-factor fields below."
-        result == "paired" -> "Paired. The session starts automatically."
-        result.startsWith("error") -> "That did not work — check the entry and try again."
-        else -> result
+    /** Result text + its UI_STATUS_SET label. The error label carries
+     *  the flow's own error kind (an internal constant, never a
+     *  server message), so the kind is visible in the log even though
+     *  the user-facing text stays generic. */
+    private fun describePairingResult(result: String): Pair<String, String> = when {
+        result == "otp_sent" -> "Code sent. Enter it below." to "code_sent"
+        result == "two_factor_required" -> Pair(
+            "Your account asked for a second factor — use the two-factor fields below.",
+            "two_factor_required"
+        )
+        result == "paired" ->
+            PairingStatusState.PAIRED_TEXT to "paired"
+        result.startsWith("error") -> {
+            val kind = result.removePrefix("error:").removePrefix("error")
+            val label = if (kind.matches(Regex("[a-z_]{1,32}"))) {
+                "error_$kind"
+            } else {
+                "error"
+            }
+            "That did not work — check the entry and try again." to label
+        }
+        else -> result to "result"
     }
 
     companion object {

@@ -45,6 +45,13 @@ def _staging_age_s(state_dir: str) -> float | None:
         return None
 
 
+def staged_token_age_s(state_dir: str) -> float | None:
+    """Public read of the staging age (FIX-PASS-004): seconds since
+    the token was staged, or None when absent/unreadable. Age only —
+    never the value."""
+    return _staging_age_s(state_dir)
+
+
 def consume_staged_token(state_dir: str) -> str | None:
     """The ONLY read of the staged SDK token (mint path only).
 
