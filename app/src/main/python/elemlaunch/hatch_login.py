@@ -26,6 +26,17 @@ FIX-PASS-001 step 2 (findings C2-01..C2-05): this flow FAILS CLOSED.
   anything is written; the previous pairing survives untouched until
   the new record is verified, then replaces it atomically through the
   SDK's config.save_json, with a post-save re-read (C2-03).
+- FIX-PASS-006 (LAUNCHER-008): /auth/start's success body is now
+  read for a session token (the _SESSION_KEYS family). On-device
+  evidence (LAUNCHER-007, attempt db0d31bd) showed start accepted
+  at 201 but the following bearer-less /auth/send_otp refused with
+  HTTP 401 — the working hypothesis is that start issues the
+  session token send_otp and confirm_otp expect as their Bearer.
+  When start yields a token it is stored on the session and
+  presented to both steps; when it yields none, both steps are
+  called exactly as before (no bearer) — the new diagnostics log
+  the start body's key NAMES (never values) so the hypothesis is
+  settled by the next device run either way.
 - Persisted endpoint values are validated against the
   SPEC-AMENDMENT-001 allowlist; out-of-list values fall back to the
   SDK defaults (C2-01).
@@ -173,6 +184,31 @@ def _server_error_label(data: dict) -> str:
             if isinstance(value, str) and value in _SERVER_ERROR_LABELS:
                 return value
     return "none"
+
+
+def _response_key_names(data) -> list[str]:
+    """FIX-PASS-006: sorted top-level key NAMES of a response body
+    that are safe to log as labels. Keys are protocol field names,
+    never values; a key that is not a short safe token is dropped
+    silently. This exists to settle which fields /auth/start
+    actually returns — the values stay unlogged either way."""
+    if not isinstance(data, dict):
+        return []
+    return sorted(
+        key
+        for key in data
+        if isinstance(key, str) and _SAFE_LABEL.fullmatch(key)
+    )
+
+
+def _diag_response_keys(attempt_id, step: str, data) -> None:
+    """One SIGNIN_RESPONSE_KEYS line per safe key name of a response
+    body (see _response_key_names). Never raises (via _diag)."""
+    for key_name in _response_key_names(data):
+        _diag(
+            "SIGNIN_RESPONSE_KEYS", attempt_id,
+            step=step, key_name=key_name,
+        )
 
 
 def _http_outcome(status: int, exc_kind: str | None) -> str:
@@ -447,24 +483,40 @@ class _Session:
             return "error:rejected"
         self.contact = contact.strip()
         status, data = self.http.post("/auth/start", {"contact": self.contact})
+        # FIX-PASS-006: start may issue the session token the later
+        # steps expect as their Bearer (see header note). Extract it
+        # with the same shape discipline confirm uses; when start
+        # yields none, the flow proceeds exactly as before,
+        # bearer-less — never a failure in itself.
+        start_token = (
+            _first_token(data, _SESSION_KEYS) if _is_success(status) else None
+        )
+        if start_token:
+            self.session_token = start_token
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="start",
             outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
+            start_token_present=start_token is not None,
         )
+        _diag_response_keys(self.attempt_id, "start", data)
         if status == 0:
             self.clear()
             return "error:network"
         if not _is_success(status):
             self.clear()
             return "error:rejected"
-        status, data = self.http.post("/auth/send_otp", {"contact": self.contact})
+        send_bearer = self.session_token
+        status, data = self.http.post(
+            "/auth/send_otp", {"contact": self.contact}, bearer=send_bearer
+        )
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
             step="send_otp",
             outcome="accepted" if _is_success(status) else "rejected",
             error_label=_server_error_label(data),
+            bearer_present=send_bearer is not None,
         )
         if status == 0:
             self.clear()
@@ -508,7 +560,12 @@ class _Session:
         if not isinstance(code, str) or not (1 <= len(code.strip()) <= 64):
             return "error:rejected"
         body = {"code": code.strip(), "contact": self.contact}
-        status, data = self.http.post("/auth/confirm_otp", body)
+        # FIX-PASS-006: present the session token when one is held
+        # (e.g. issued by /auth/start); bearer=None when absent is
+        # exactly the pre-pass behavior.
+        status, data = self.http.post(
+            "/auth/confirm_otp", body, bearer=self.session_token
+        )
         token = _first_token(data, _SESSION_KEYS) if _is_success(status) else None
         _diag(
             "SIGNIN_RESPONSE", self.attempt_id,
