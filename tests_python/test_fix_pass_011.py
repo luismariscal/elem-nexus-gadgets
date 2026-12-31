@@ -26,17 +26,14 @@ applied on top of Meta's expectations:
   and calling it through a variable is rejected.
 - P3 (the pinned receiver form) and P4 (nested _run_command
   capture) stay PASS.
-- F5-link-result-dead-branch: classified by the actual compile
-  (see test_F5 below), and the classification is INTERPRETER-
-  DEPENDENT — measured, not assumed: CPython 3.12 (elem's host)
-  eliminates the `if False:` branch (no "link.result" const
-  survives -> F5 is a CORE fail there), while CPython 3.11
-  (CI + the Chaquopy device runtime) KEEPS the branch (consts
-  include "link.result" -> the verifier accepts the shape and
-  F5 is a RESIDUAL there, exactly Meta's predicted outcome for
-  the 3.11 build). The test asserts whichever behavior the
-  running interpreter's compile implies, so the suite is green
-  and honest on both; the DEVICE classification is RESIDUAL.
+- F5-link-result-dead-branch: a CORE fail on BOTH interpreters,
+  by different mechanisms (measured in CI run 52963873393):
+  CPython 3.12 (host) eliminates the `if False:` branch, so the
+  "link.result" const never reaches the code object; CPython
+  3.11 (CI + Chaquopy device runtime) KEEPS the branch's consts,
+  but the dead branch's self.send fails the pin-strict call-form
+  rule, so the verifier still refuses. Meta predicted a residual
+  on 3.11; the call-form rule closes it there too.
 - R2-send-referenced-not-called: PROMOTED from residual to core
   FAIL. Meta left it residual on the assumption that catching it
   needs dataflow analysis; it does not — the pin-strict call-form
@@ -266,23 +263,13 @@ class MetaQ2CoreCasesTest(unittest.TestCase):
                 assert_fail(factory())
 
     def test_F5_link_result_dead_branch(self):
-        # Classification, per Meta's note and elem's adjudication:
-        # F5 is a core FAIL case IFF the running interpreter's
-        # compiler eliminates the `if False:` branch. Measured:
-        # 3.12 (host) eliminates it; 3.11 (CI + device Chaquopy)
-        # keeps it — consts then include "link.result", the
-        # verifier accepts the dead-branch shape, and F5 is a
-        # RESIDUAL on the interpreter that actually ships. This
-        # test asserts the behavior the local compile implies,
-        # so both interpreters run green with the classification
-        # stated, never silently flipped.
-        fn = make_invoke(F5_SOURCE)
-        if "link.result" in _all_string_consts(fn):
-            # Dead branch survived compilation (3.11): residual.
-            assert_pass(fn)
-        else:
-            # Dead branch eliminated (3.12): core fail.
-            assert_fail(fn)
+        # Core FAIL on both interpreters, by different mechanisms
+        # (CI-measured): on 3.12 the compiler eliminates the
+        # `if False:` branch ("link.result" never becomes a
+        # const); on 3.11 (CI + device) the branch's consts
+        # survive but its self.send fails the pin-strict
+        # call-form rule. Either way the verifier refuses.
+        assert_fail(make_invoke(F5_SOURCE))
 
 
 class MetaQ2ResidualTest(unittest.TestCase):
