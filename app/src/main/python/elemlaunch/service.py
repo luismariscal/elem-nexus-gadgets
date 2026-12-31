@@ -48,6 +48,36 @@ LAUNCHER-009 device failure (invoke_patch.install raising on
 archive-loaded bytecode) surfaced in logcat only as a bare
 PyException; any future device-only failure in this chain now
 names its step in a single log line.
+
+FIX-PASS-009 (LAUNCHER-011, PREMORTEM-001 PM-01 + PM-02):
+- PM-01: elemlaunch.platform_shims.install_all() runs as the first
+  labeled step of start() and again at the _run() prologue, so the
+  pwd stub is in sys.modules before any musegadget.executor import
+  (the shipped Chaquopy stdlib has no pwd; the vendored executor
+  imports it at top level and the session thread died on device).
+- PM-02: _run()'s whole prologue (imports, catalog replacement,
+  identity load, executor/Service construction, pump creation) is
+  wrapped by _run_prologue(): any exception there emits ONE
+  label-only line and notifies the bridge "offline" before the
+  thread exits. A pre-loop death is no longer silent (previously
+  only a raw threading-excepthook traceback on stderr) and no
+  longer leaves a stale state behind.
+
+FIX-PASS-010 (LAUNCHER-012, META-BRIDGE-018):
+- PM-02 labels split: the single "run_prologue" label is now
+  three — "run_imports" (shims, upstream imports, catalog
+  replacement), "run_identity" (identity load) and
+  "run_construct" (executor/Service/pump construction) — so the
+  next pre-loop death names its phase, not just its exception
+  class. Each phase failure still emits exactly one label-only
+  line and notifies the bridge "offline" exactly once.
+- PM-04 observability (time-boxed accept): after Service
+  construction, one label-only line —
+  "ElemStart: sdk_token_present=true|false" — records whether
+  the upstream Service got an SDK token, so the accepted PM-04
+  posture (service runs with sdk_token=None; see PREMORTEM-001)
+  is observable instead of silent. No behavior change; no token
+  is persisted anywhere new.
 """
 
 from __future__ import annotations
@@ -58,19 +88,26 @@ import re
 import sys
 import threading
 
-from elemlaunch import env
+from elemlaunch import env, platform_shims
 
 BRIDGE = None
 
 # FIX-PASS-008: step labels are internal constants; only these may
-# ever appear in an ElemStart line.
+# ever appear in an ElemStart line. FIX-PASS-009 adds
+# "platform_shims" (PM-01) and "run_prologue" (PM-02);
+# FIX-PASS-010 splits "run_prologue" into the three phase labels
+# "run_imports" / "run_identity" / "run_construct".
 _START_STEPS = frozenset({
     "imports",
+    "platform_shims",
     "env_setup",
     "cleanup_staging",
     "sanitize_endpoints",
     "arm_redaction",
     "invoke_patch",
+    "run_imports",
+    "run_identity",
+    "run_construct",
 })
 _SAFE_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,48}")
 
@@ -99,6 +136,20 @@ def _emit_start_ok() -> None:
         pass
 
 
+def _emit_sdk_token_present(present: bool) -> None:
+    """FIX-PASS-010 (PM-04 observability): one label-only line
+    recording whether the constructed Service received an SDK
+    token. A boolean only — never the token. Never raises."""
+    try:
+        print(
+            f"ElemStart: sdk_token_present={'true' if present else 'false'}",
+            file=sys.stderr,
+            flush=True,
+        )
+    except Exception:
+        pass
+
+
 def _start_step(step: str, fn, *args):
     """Run one labeled start step. On failure, emit the step's
     ElemStart line and RE-RAISE — the loud-failure contract is
@@ -120,6 +171,10 @@ def start(state_dir: str, bridge) -> None:
     """Called from the Kotlin SessionService (background thread)."""
     global BRIDGE, _thread, _generation
     BRIDGE = bridge
+    # FIX-PASS-009 (PM-01): platform shims FIRST — the pwd stub must
+    # be in sys.modules before any musegadget.executor import can
+    # happen in this process. Labeled like every other start step.
+    _start_step("platform_shims", platform_shims.install_all)
     # FIX-PASS-008: every synchronous step is labeled; a failure
     # emits one ElemStart line (step + exception class only) and
     # propagates, unchanged.
@@ -151,8 +206,38 @@ def start(state_dir: str, bridge) -> None:
         _thread.start()
 
 
-def _run(state_dir: str, bridge, generation: int) -> None:
-    global _service, _loop
+class _PrologueAborted(Exception):
+    """Internal control flow: a _run() prologue phase has already
+    emitted its ElemStart line and notified the bridge "offline";
+    _run() simply exits. Never escapes _run()."""
+
+
+def _run_phase(step: str, bridge, fn, *args):
+    """Run one labeled _run() prologue phase. On failure: emit the
+    phase's one label-only ElemStart line, notify the bridge
+    "offline" (exactly once — the notification must not mask or
+    duplicate the failure report), and raise _PrologueAborted."""
+    try:
+        return fn(*args)
+    except Exception as exc:
+        _emit_start_failure(step, exc)
+        try:
+            bridge.notifySessionState("offline")
+        except Exception:
+            pass
+        raise _PrologueAborted from exc
+
+
+def _prologue_imports(bridge):
+    """Phase run_imports: platform shims (PM-01's lazy install
+    point — covers any entry that reaches _run() without going
+    through start()), the upstream imports, and the catalog
+    replacement with its C1-B01 assertion. Returns the imported
+    modules as a tuple, or None when the catalog assertion aborted
+    the start (the bridge has already been told "offline" on that
+    path, exactly as before)."""
+    platform_shims.install_all()
+
     import musegadget.executor as executor_mod
     import musegadget.service as service_mod
     from musegadget import config, identity
@@ -172,9 +257,16 @@ def _run(state_dir: str, bridge, generation: int) -> None:
                 bridge.notifySessionState("offline")
             except Exception:
                 pass
-            return
+            return None
+    return executor_mod, service_mod, config, identity, commands, compat, events
 
-    ident = identity.load_or_create()
+
+def _prologue_construct(state_dir: str, bridge, generation: int, mods, ident):
+    """Phase run_construct: executor construction, the SDK-token
+    read, Service construction (with the PM-04 observability line),
+    _service publication, and event-pump creation."""
+    global _service
+    _executor_mod, service_mod, config, _identity, _commands, compat, events = mods
     executor = compat.ElemExecutor(compat.android_account(state_dir), bridge)
     try:
         sdk_token = config.sdk_token()
@@ -186,12 +278,58 @@ def _run(state_dir: str, bridge, generation: int) -> None:
         sdk_token=sdk_token,
         display_name="ELEM Launcher",
     )
+    # FIX-PASS-010 (PM-04 observability): the Service is built;
+    # record whether it received an SDK token. Boolean only.
+    _emit_sdk_token_present(sdk_token is not None)
     with _lock:
         if generation == _generation:
             _service = service
 
     queue_dir = os.path.join(os.path.dirname(state_dir.rstrip("/")), "event_queue")
     pump = events.EventPump(queue_dir, bridge)
+    return service, pump
+
+
+def _run_prologue(state_dir: str, bridge, generation: int):
+    """Everything _run() needs before the service loop starts, in
+    three labeled phases (FIX-PASS-010): run_imports (shims,
+    upstream imports, catalog replacement), run_identity (identity
+    load) and run_construct (executor/Service/pump construction).
+    Returns (service, pump), or None when the catalog assertion
+    aborted the start. A phase failure emits its ElemStart line,
+    notifies the bridge, and raises _PrologueAborted."""
+    mods = _run_phase("run_imports", bridge, _prologue_imports, bridge)
+    if mods is None:
+        return None  # Catalog assertion aborted; bridge notified.
+    ident = _run_phase("run_identity", bridge, mods[3].load_or_create)
+    return _run_phase(
+        "run_construct",
+        bridge,
+        _prologue_construct,
+        state_dir,
+        bridge,
+        generation,
+        mods,
+        ident,
+    )
+
+
+def _run(state_dir: str, bridge, generation: int) -> None:
+    global _service, _loop
+    # FIX-PASS-009 (PM-02) + FIX-PASS-010 label split: a prologue
+    # failure used to kill this thread with only a raw traceback on
+    # stderr — no ElemStart line, no bridge notification, and
+    # Kotlin's next start attempt re-died the same way. Now the
+    # failing phase emits one label-only line (phase + exception
+    # class, never the message) and tells the bridge "offline"
+    # before the thread exits (see _run_phase).
+    try:
+        prologue = _run_prologue(state_dir, bridge, generation)
+    except _PrologueAborted:
+        return  # Already emitted + notified by the failing phase.
+    if prologue is None:
+        return  # Catalog assertion aborted; bridge already notified.
+    service, pump = prologue
 
     async def _amain() -> None:
         global _loop

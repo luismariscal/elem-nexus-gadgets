@@ -254,13 +254,23 @@ def _fresh_fake_link_session_class():
                 )
             await self.send({"method": "link.result", "id": invoke_id, **result})
 
+    # FIX-PASS-010: install() verifies the pinned method's
+    # __module__ structurally; the fake stands in for
+    # musegadget.link_client's class, so it declares that module.
+    FakeLinkSession._invoke.__module__ = "musegadget.link_client"
     return FakeLinkSession
 
 
 class _DriftedLinkSession:
     async def _invoke(self, message):
         # Drifted shape: none of the structural markers are present.
+        # (__module__ is set to the pinned module below, so the
+        # FIX-PASS-010 refusal comes from the missing markers, not
+        # from the structural identity checks.)
         return None
+
+
+_DriftedLinkSession._invoke.__module__ = "musegadget.link_client"
 
 
 class InvokePatchInstallFailureTest(unittest.TestCase):

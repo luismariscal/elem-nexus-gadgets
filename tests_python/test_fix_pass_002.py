@@ -68,6 +68,12 @@ class _FakeLinkSession:
         await self.send({"method": "link.result", "id": invoke_id, **result})
 
 
+# FIX-PASS-010: install() verifies the pinned method's __module__
+# structurally; the fake stands in for musegadget.link_client's
+# class, so it declares that module.
+_FakeLinkSession._invoke.__module__ = "musegadget.link_client"
+
+
 class InvokePatchInstallTest(unittest.TestCase):
     def test_install_replaces_invoke_and_is_idempotent(self):
         module = types.SimpleNamespace(LinkSession=_FakeLinkSession)

@@ -52,20 +52,31 @@ FIX-PASS-008 (LAUNCHER-010): the shipped APK contains no .py files
 archives, so on device inspect.getsource(LinkSession._invoke)
 raises and install() propagated, refusing service start even
 though the pinned shape was intact (device logcat: SESSION_START
-then start_failed reason=PyException). install() now falls back,
-ONLY when the source cannot be retrieved, to
-verify_invoke_shape_code(): the same structural markers checked
-against the function's code object (co_consts / co_names, recursing
-into nested code objects). The fallback is exactly as strict — an
-unverifiable or drifted shape still raises, so the loud-failure
-contract (META-BRIDGE-015 item 5c) is unchanged; verification is
-never skipped.
+then start_failed reason=PyException). install() gained a
+code-object fallback (verify_invoke_shape_code) used only when
+the source could not be retrieved.
+
+FIX-PASS-010 (LAUNCHER-012, META-BRIDGE-018 Q4 + Q2): runtime
+verification is now BYTECODE-ONLY. install() always runs
+verify_invoke_shape_code on the function object and never touches
+inspect.getsource — the verifier that runs on device is the same
+one the tests exercise, so the two can no longer drift apart.
+verify_invoke_shape (the source-marker check) survives ONLY as a
+pin-provenance test, run against the vendored SDK source file on
+disk at test time (tests_python/test_fix_pass_002.py), where
+sources actually exist. The bytecode verifier is strengthened per
+Q2: the coupled markers (message.get("id"), self._invokes,
+self._run_command, self.send) are checked by INSTRUCTION
+ADJACENCY via the dis module, not mere name presence, and
+structural checks (qualname, module, coroutine, signature) are
+added. The loud-failure contract is unchanged: an unverifiable
+or drifted shape still raises and the service refuses to start.
 """
 
 from __future__ import annotations
 
 import asyncio
-import inspect
+import dis
 import logging
 import threading
 import types
@@ -162,7 +173,15 @@ async def _invoke_with_correlation(self, message):
 
 def verify_invoke_shape(source: str) -> None:
     """Raise unless `source` (the text of LinkSession._invoke) has
-    every structural marker the mirror depends on."""
+    every structural marker the mirror depends on.
+
+    FIX-PASS-010: this source-text check is NO LONGER on the
+    runtime path. It is the pin-provenance check, exercised by the
+    test suite against the vendored SDK source file on disk
+    (tests_python/test_fix_pass_002.py), where sources exist. The
+    runtime verifier is verify_invoke_shape_code below — one
+    verifier, identical on desktop and device (META-BRIDGE-018 Q4).
+    """
     missing = [marker for marker in _REQUIRED_MARKERS if marker not in source]
     if missing:
         raise RuntimeError(
@@ -172,32 +191,51 @@ def verify_invoke_shape(source: str) -> None:
         )
 
 
-# FIX-PASS-008: bytecode equivalents of _REQUIRED_MARKERS. On device
-# the pinned module ships as archive-loaded .pyc, so the source
-# check above cannot run; these checks run against the code object
-# instead. Mapping (source marker -> code-object check):
-#   'message.get("id")'  -> "id" in co_consts AND "get" in co_names
-#   "run_in_executor"    -> "run_in_executor" in co_names
-#   '"link.result"'      -> "link.result" in co_consts
-#   "self._invokes"      -> "_invokes" in co_names
-#   "self._run_command"  -> "_run_command" in co_names
-#   "self.send"          -> "send" in co_names
-# co_consts / co_names are aggregated over the function AND every
-# nested code object found in its co_consts (comprehensions,
-# lambdas, nested defs), so a marker used inside a nested scope
-# counts exactly as it would in the source text.
-_CODE_CONST_MARKERS = (
-    # (required string constant, source marker it stands for)
-    ("link.result", '"link.result"'),
-    ("id", 'message.get("id")'),
-)
-_CODE_NAME_MARKERS = (
-    # (required entry in co_names, source marker it stands for)
-    ("get", 'message.get("id")'),
-    ("run_in_executor", "run_in_executor"),
-    ("_invokes", "self._invokes"),
-    ("_run_command", "self._run_command"),
-    ("send", "self.send"),
+# FIX-PASS-010: the runtime verifier. Bytecode equivalents of
+# _REQUIRED_MARKERS, in two layers:
+#
+# Presence layer (aggregated over the function and every code
+# object reachable from it — see _function_code_objects):
+#   '"link.result"'   -> "link.result" in co_consts
+#   "run_in_executor" -> "run_in_executor" in co_names
+#
+# Adjacency layer (META-BRIDGE-018 Q2): the coupled markers are
+# checked by instruction adjacency via dis, because bare name
+# presence decouples receiver, method and argument:
+#   'message.get("id")' -> LOAD 'message', then (within the next
+#       3 instructions) an attribute load of "get", then
+#       LOAD_CONST "id"
+#   "self._invokes" / "self._run_command" / "self.send" ->
+#       LOAD 'self', then (within the next 2 instructions) an
+#       attribute load of the respective name
+# Adjacency is evaluated per code object (a pattern split across
+# two scopes is not a pattern), over every walked code object.
+#
+# Structural layer: the function must BE the pinned method —
+# __qualname__ ends with "LinkSession._invoke", __module__ is
+# "musegadget.link_client", it is a coroutine function, and its
+# parameters are exactly (self, message), which the mirror's
+# call convention assumes.
+_RECEIVER_LOAD_OPS = frozenset({
+    "LOAD_FAST",
+    "LOAD_FAST_CLASS",
+    # A receiver captured by a nested scope (the mirror's markers
+    # used inside a nested def) loads via DEREF; it is still the
+    # same variable, so the coupling the adjacency check protects
+    # holds. Without these, a nested-scope variant of the pinned
+    # shape would false-fail.
+    "LOAD_DEREF",
+    "LOAD_CLASSDEREF",
+})
+_ATTR_LOAD_OPS = frozenset({"LOAD_METHOD", "LOAD_ATTR"})
+# inspect.CO_COROUTINE, spelled as the flag bit so the runtime
+# path does not import inspect at all (FIX-PASS-010).
+_CO_COROUTINE = 0x80
+_SELF_ATTR_MARKERS = (
+    # (attribute name, source marker it stands for, window)
+    ("_invokes", "self._invokes", 2),
+    ("_run_command", "self._run_command", 2),
+    ("send", "self.send", 2),
 )
 
 
@@ -210,30 +248,137 @@ def _walk_code_objects(code):
             yield from _walk_code_objects(const)
 
 
-def verify_invoke_shape_code(code) -> None:
-    """Raise unless the code object of LinkSession._invoke carries
-    the bytecode equivalent of every marker in _REQUIRED_MARKERS.
+def _function_code_objects(fn):
+    """Every code object the verifier must consider for `fn`: its
+    own __code__ (recursing into nested co_consts), PLUS code
+    objects reachable from __defaults__, __kwdefaults__ and
+    __closure__ cells (META-BRIDGE-018 recursion caveat — a marker
+    the mirror depends on could live in a default or a closure
+    cell's function, and the walk must not miss it)."""
+    roots = []
 
-    This is the device-side twin of verify_invoke_shape, for when
-    the source text is unavailable (archive-loaded bytecode). It is
-    NOT a weaker check: any missing marker raises the same style of
-    RuntimeError naming the missing source markers."""
+    def _add(value):
+        if isinstance(value, types.CodeType):
+            roots.append(value)
+        elif isinstance(value, types.FunctionType):
+            roots.append(value.__code__)
+
+    _add(fn.__code__)
+    for value in fn.__defaults__ or ():
+        _add(value)
+    for value in (fn.__kwdefaults__ or {}).values():
+        _add(value)
+    for cell in fn.__closure__ or ():
+        try:
+            _add(cell.cell_contents)
+        except ValueError:
+            continue  # Empty cell: nothing reachable from it.
+    seen = set()
+    for root in roots:
+        for code in _walk_code_objects(root):
+            if id(code) not in seen:
+                seen.add(id(code))
+                yield code
+
+
+def _instructions(code):
+    """The code object's instructions with CACHE entries removed,
+    so adjacency windows count real instructions on every Python
+    version the pin runs (3.11 device, 3.12 host)."""
+    return [
+        ins for ins in dis.get_instructions(code) if ins.opname != "CACHE"
+    ]
+
+
+def _adjacent_attr(instrs, receiver: str, attr: str, window: int) -> bool:
+    """True when a load of `receiver` is followed, within the next
+    `window` instructions, by an attribute load of `attr`."""
+    for idx, ins in enumerate(instrs):
+        if ins.opname in _RECEIVER_LOAD_OPS and ins.argval == receiver:
+            for nxt in instrs[idx + 1: idx + 1 + window]:
+                if nxt.opname in _ATTR_LOAD_OPS and nxt.argval == attr:
+                    return True
+    return False
+
+
+def _adjacent_message_get_id(instrs) -> bool:
+    """True for the coupled pattern message.get("id"): a load of
+    `message`, an attribute load of "get" within the next 3
+    instructions, and LOAD_CONST "id" immediately after it."""
+    for idx, ins in enumerate(instrs):
+        if ins.opname in _RECEIVER_LOAD_OPS and ins.argval == "message":
+            for j in range(idx + 1, min(idx + 4, len(instrs))):
+                nxt = instrs[j]
+                if nxt.opname in _ATTR_LOAD_OPS and nxt.argval == "get":
+                    if (
+                        j + 1 < len(instrs)
+                        and instrs[j + 1].opname == "LOAD_CONST"
+                        and instrs[j + 1].argval == "id"
+                    ):
+                        return True
+    return False
+
+
+def verify_invoke_shape_code(fn) -> None:
+    """Raise unless `fn` (the LinkSession._invoke function object)
+    IS the pinned method and carries, in its bytecode, every
+    structural marker the mirror depends on.
+
+    This is THE runtime verifier (FIX-PASS-010): install() runs it
+    on desktop and device alike; the source-text twin
+    (verify_invoke_shape) is a test-time pin check only. Any failed
+    check raises the same style of RuntimeError naming the failed
+    markers — verification is never skipped or softened."""
+    code = getattr(fn, "__code__", None)
+    if code is None:
+        raise RuntimeError(
+            "pinned LinkSession._invoke cannot be verified: no "
+            "code object; refusing to patch. Review "
+            "elemlaunch.invoke_patch against the new SDK pin."
+        )
+
+    structural = []
+    qualname = getattr(fn, "__qualname__", "")
+    if not (isinstance(qualname, str) and qualname.endswith("LinkSession._invoke")):
+        structural.append("__qualname__ is not LinkSession._invoke")
+    if getattr(fn, "__module__", None) != "musegadget.link_client":
+        structural.append("__module__ is not musegadget.link_client")
+    if not code.co_flags & _CO_COROUTINE:
+        structural.append("not a coroutine function")
+    params = code.co_varnames[: code.co_argcount]
+    if params != ("self", "message"):
+        structural.append("parameters are not (self, message)")
+
     consts: set = set()
     names: set = set()
-    for item in _walk_code_objects(code):
+    per_code_instrs = []
+    for item in _function_code_objects(fn):
         consts.update(c for c in item.co_consts if isinstance(c, str))
         names.update(item.co_names)
+        per_code_instrs.append(_instructions(item))
+
     missing = []
-    for const, marker in _CODE_CONST_MARKERS:
-        if const not in consts and marker not in missing:
+    if "link.result" not in consts:
+        missing.append('"link.result"')
+    if "run_in_executor" not in names:
+        missing.append("run_in_executor")
+    if not any(_adjacent_message_get_id(i) for i in per_code_instrs):
+        missing.append('message.get("id")')
+    for attr, marker, window in _SELF_ATTR_MARKERS:
+        if attr not in names or not any(
+            _adjacent_attr(i, "self", attr, window) for i in per_code_instrs
+        ):
             missing.append(marker)
-    for name, marker in _CODE_NAME_MARKERS:
-        if name not in names and marker not in missing:
-            missing.append(marker)
-    if missing:
+
+    if missing or structural:
+        parts = []
+        if missing:
+            parts.append(f"missing markers: {missing}")
+        if structural:
+            parts.append(f"structural failures: {structural}")
         raise RuntimeError(
             "pinned LinkSession._invoke has drifted; refusing to "
-            f"patch (missing markers: {missing}). Review "
+            f"patch ({'; '.join(parts)}). Review "
             "elemlaunch.invoke_patch against the new SDK pin."
         )
 
@@ -245,8 +390,8 @@ def install(module=None) -> None:
     pass nothing and the real musegadget.link_client is imported.
 
     Failure is LOUD by design (META-BRIDGE-015 item 5c): if the
-    pinned _invoke has drifted, verify_invoke_shape raises and the
-    caller (service.start) propagates — the service refuses to
+    pinned _invoke has drifted, verify_invoke_shape_code raises and
+    the caller (service.start) propagates — the service refuses to
     start rather than run unpatched and silently lose §0.1 dedup.
 
     FIX-PASS-003 (E3-N02): idempotence is keyed on the identity of
@@ -254,34 +399,23 @@ def install(module=None) -> None:
     if link_client were ever reloaded fresh in this process, the
     NEW LinkSession class is patched too.
 
-    FIX-PASS-008: verification prefers the source text. Only when
-    inspect.getsource cannot retrieve it (TypeError/OSError — the
-    on-device case, where the module is archive-loaded .pyc) does
-    install() fall back to verify_invoke_shape_code on the
-    function's __code__. A retrievable-but-drifted source still
-    raises from the SOURCE check; the fallback never rescues it.
-    And if the fallback cannot verify either (no __code__, missing
-    markers) it raises — verification is never silently skipped.
+    FIX-PASS-010: verification is bytecode-only, at runtime and in
+    tests alike. install() never reads source text (the shipped
+    APK has none to read); the source-marker check survives only
+    as the test-time pin-provenance check.
     """
     global _original_invoke
     if module is None:
         from musegadget import link_client as module
     if module.LinkSession._invoke is _invoke_with_correlation:
         return
-    try:
-        source = inspect.getsource(module.LinkSession._invoke)
-    except (TypeError, OSError):
-        source = None
-    if source is not None:
-        verify_invoke_shape(source)
-    else:
-        code = getattr(module.LinkSession._invoke, "__code__", None)
-        if code is None:
-            raise RuntimeError(
-                "pinned LinkSession._invoke cannot be verified: no "
-                "source text and no code object; refusing to patch. "
-                "Review elemlaunch.invoke_patch against the new SDK pin."
-            )
-        verify_invoke_shape_code(code)
-    _original_invoke = module.LinkSession._invoke
+    fn = module.LinkSession._invoke
+    if getattr(fn, "__code__", None) is None:
+        raise RuntimeError(
+            "pinned LinkSession._invoke cannot be verified: no "
+            "code object; refusing to patch. Review "
+            "elemlaunch.invoke_patch against the new SDK pin."
+        )
+    verify_invoke_shape_code(fn)
+    _original_invoke = fn
     module.LinkSession._invoke = _invoke_with_correlation
