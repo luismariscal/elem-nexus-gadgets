@@ -35,17 +35,79 @@ FIX-PASS-002 (Meta N-02, N-03):
 - A1-01: the link invoke-ID correlation patch
   (elemlaunch.invoke_patch) is installed at start, before any
   LinkSession can dispatch.
+
+FIX-PASS-008 (LAUNCHER-010): each synchronous step of start() is
+labeled, and a failure emits ONE label-only stderr line —
+"ElemStart: step=<label> exc=<ExceptionClassName>" — before the
+exception propagates (start still fails loudly, exactly as
+before). No exception message, value, or path is ever emitted:
+the step label comes from a fixed allowlist and the exception
+contributes only its class name. When every step succeeds, one
+"ElemStart: steps_ok=true" line is emitted. Rationale: the
+LAUNCHER-009 device failure (invoke_patch.install raising on
+archive-loaded bytecode) surfaced in logcat only as a bare
+PyException; any future device-only failure in this chain now
+names its step in a single log line.
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import re
+import sys
 import threading
 
 from elemlaunch import env
 
 BRIDGE = None
+
+# FIX-PASS-008: step labels are internal constants; only these may
+# ever appear in an ElemStart line.
+_START_STEPS = frozenset({
+    "imports",
+    "env_setup",
+    "cleanup_staging",
+    "sanitize_endpoints",
+    "arm_redaction",
+    "invoke_patch",
+})
+_SAFE_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,48}")
+
+
+def _emit_start_failure(step: str, exc: BaseException) -> None:
+    """One label-only line naming the failed start step and the
+    exception's CLASS NAME. Never raises; never emits the exception
+    message or any value."""
+    try:
+        if step not in _START_STEPS:
+            return
+        name = type(exc).__name__
+        if not _SAFE_TOKEN.fullmatch(name):
+            name = "Exception"
+        print(f"ElemStart: step={step} exc={name}", file=sys.stderr, flush=True)
+    except Exception:
+        pass  # Diagnostics must never break the flow they observe.
+
+
+def _emit_start_ok() -> None:
+    """One line confirming every synchronous start step succeeded.
+    Never raises."""
+    try:
+        print("ElemStart: steps_ok=true", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _start_step(step: str, fn, *args):
+    """Run one labeled start step. On failure, emit the step's
+    ElemStart line and RE-RAISE — the loud-failure contract is
+    unchanged; the line is evidence, not handling."""
+    try:
+        return fn(*args)
+    except Exception as exc:
+        _emit_start_failure(step, exc)
+        raise
 
 _service = None
 _loop: asyncio.AbstractEventLoop | None = None
@@ -58,16 +120,26 @@ def start(state_dir: str, bridge) -> None:
     """Called from the Kotlin SessionService (background thread)."""
     global BRIDGE, _thread, _generation
     BRIDGE = bridge
-    from elemlaunch import invoke_patch, pairing
+    # FIX-PASS-008: every synchronous step is labeled; a failure
+    # emits one ElemStart line (step + exception class only) and
+    # propagates, unchanged.
+    try:
+        from elemlaunch import invoke_patch, pairing
+    except Exception as exc:
+        _emit_start_failure("imports", exc)
+        raise
 
-    env.setup(state_dir)
-    pairing.cleanup_staging(state_dir)
-    pairing.sanitize_persisted_endpoints(state_dir)
-    env.arm_redaction()
+    _start_step("env_setup", env.setup, state_dir)
+    _start_step("cleanup_staging", pairing.cleanup_staging, state_dir)
+    _start_step(
+        "sanitize_endpoints", pairing.sanitize_persisted_endpoints, state_dir
+    )
+    _start_step("arm_redaction", env.arm_redaction)
     # A1-01 (FIX-PASS-002): make the link layer's invoke ID reachable
     # by the executor BEFORE any session exists. Fails loudly if the
     # pinned _invoke shape has drifted.
-    invoke_patch.install()
+    _start_step("invoke_patch", invoke_patch.install)
+    _emit_start_ok()
     with _lock:
         if _thread is not None and _thread.is_alive():
             return
