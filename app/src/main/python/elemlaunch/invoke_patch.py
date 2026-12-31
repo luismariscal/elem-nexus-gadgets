@@ -71,6 +71,25 @@ ADJACENCY via the dis module, not mere name presence, and
 structural checks (qualname, module, coroutine, signature) are
 added. The loud-failure contract is unchanged: an unverifiable
 or drifted shape still raises and the service refuses to start.
+
+FIX-PASS-011 (LAUNCHER-013, META-BRIDGE-019): the verifier is
+tightened to Meta AI's Q2 case suite, adjudicated PIN-STRICT by
+elem — the runtime verifier certifies the PINNED SDK shape, and
+alternate forms force review on refactor rather than passing.
+Adjacency is now IMMEDIATE (the attribute load must be the very
+next instruction after the receiver load), so chained forms like
+self.other.send no longer pass. Three checks are new: the
+run_in_executor RECEIVER rule (a loop/_loop/event_loop variable,
+or the get_running_loop()/get_event_loop() call chain — the
+pinned form), the self.send CALL-FORM rule (the loaded method
+must actually be called, not referenced and stored), and the
+full signature shape (no positional-only, keyword-only, default,
+*args or **kwargs parameters). EXTENDED_ARG is filtered
+alongside CACHE before adjacency matching. The case suite lives
+in tests_python/test_fix_pass_011.py; the residuals it cannot
+catch without dataflow analysis (dead nested helpers, referenced
+run_in_executor, unused "link.result" const, closure smuggling)
+stay documented there as strict expected-failures.
 """
 
 from __future__ import annotations
@@ -191,31 +210,48 @@ def verify_invoke_shape(source: str) -> None:
         )
 
 
-# FIX-PASS-010: the runtime verifier. Bytecode equivalents of
-# _REQUIRED_MARKERS, in two layers:
+# FIX-PASS-010/011: the runtime verifier. Bytecode equivalents
+# of _REQUIRED_MARKERS, in three layers:
 #
 # Presence layer (aggregated over the function and every code
 # object reachable from it — see _function_code_objects):
 #   '"link.result"'   -> "link.result" in co_consts
-#   "run_in_executor" -> "run_in_executor" in co_names
 #
-# Adjacency layer (META-BRIDGE-018 Q2): the coupled markers are
-# checked by instruction adjacency via dis, because bare name
-# presence decouples receiver, method and argument:
-#   'message.get("id")' -> LOAD 'message', then (within the next
-#       3 instructions) an attribute load of "get", then
-#       LOAD_CONST "id"
-#   "self._invokes" / "self._run_command" / "self.send" ->
-#       LOAD 'self', then (within the next 2 instructions) an
-#       attribute load of the respective name
+# Adjacency layer (META-BRIDGE-018 Q2, tightened PIN-STRICT by
+# META-BRIDGE-019): the coupled markers are checked by
+# instruction adjacency via dis, because bare name presence
+# decouples receiver, method and argument. Adjacency is
+# IMMEDIATE — the attribute load must be the very next
+# instruction after the receiver load (CACHE and EXTENDED_ARG
+# filtered out first), so a chained receiver such as
+# self.other.send does NOT satisfy self.send:
+#   'message.get("id")' -> LOAD 'message', LOAD_ATTR/METHOD
+#       "get", LOAD_CONST "id", in three consecutive slots
+#   "self._invokes" / "self._run_command" -> LOAD 'self'
+#       immediately followed by the attribute load
+#   "self.send" -> the same adjacency, PLUS the call-form rule:
+#       the loaded method must be called (a CALL-family
+#       instruction follows before the value is stored, popped
+#       or returned) — a referenced-but-never-called self.send
+#       does not certify the pinned shape
+#   "run_in_executor" -> the receiver rule: the attribute load
+#       must sit on (a) a variable named loop / _loop /
+#       event_loop loaded immediately before it, or (b) the
+#       result of a get_running_loop() / get_event_loop() call
+#       (an attribute load of one of those names within the
+#       preceding 6 instructions) — the pinned form. Any other
+#       attribute receiver (executor, self._executor, ...), a
+#       bare name, or getattr() does not certify.
 # Adjacency is evaluated per code object (a pattern split across
 # two scopes is not a pattern), over every walked code object.
 #
 # Structural layer: the function must BE the pinned method —
 # __qualname__ ends with "LinkSession._invoke", __module__ is
 # "musegadget.link_client", it is a coroutine function, and its
-# parameters are exactly (self, message), which the mirror's
-# call convention assumes.
+# parameters are exactly (self, message) — both
+# positional-or-keyword, no defaults, no positional-only or
+# keyword-only parameters, no *args/**kwargs — which the
+# mirror's call convention assumes.
 _RECEIVER_LOAD_OPS = frozenset({
     "LOAD_FAST",
     "LOAD_FAST_CLASS",
@@ -228,14 +264,47 @@ _RECEIVER_LOAD_OPS = frozenset({
     "LOAD_CLASSDEREF",
 })
 _ATTR_LOAD_OPS = frozenset({"LOAD_METHOD", "LOAD_ATTR"})
-# inspect.CO_COROUTINE, spelled as the flag bit so the runtime
-# path does not import inspect at all (FIX-PASS-010).
+# Variable loads accepted as a run_in_executor receiver: the
+# pinned form reaches the loop through get_running_loop(), but a
+# plain loop variable is the same semantic receiver; what the
+# rule rejects is an ATTRIBUTE receiver (self._loop included —
+# it arrives via LOAD_ATTR, not a variable load) and unrelated
+# names. LOAD_GLOBAL/LOAD_NAME cover a module-level `loop`.
+_VAR_LOAD_OPS = _RECEIVER_LOAD_OPS | {"LOAD_GLOBAL", "LOAD_NAME"}
+_LOOP_RECEIVER_NAMES = frozenset({"loop", "_loop", "event_loop"})
+_LOOP_FACTORY_ATTRS = frozenset({"get_running_loop", "get_event_loop"})
+_LOOP_FACTORY_WINDOW = 6
+_CALL_OPS = frozenset({
+    "CALL",              # 3.11 (post-PRECALL) and 3.12+
+    "PRECALL",           # 3.11
+    "CALL_FUNCTION",     # <= 3.10 spelling, kept for safety
+    "CALL_FUNCTION_KW",
+    "CALL_FUNCTION_EX",
+})
+# Instructions that consume a loaded value WITHOUT calling it:
+# if one of these follows the self.send load before any call,
+# the method was referenced, not invoked.
+_VALUE_SINK_OPS = frozenset({
+    "STORE_FAST",
+    "STORE_DEREF",
+    "STORE_NAME",
+    "STORE_GLOBAL",
+    "STORE_ATTR",
+    "POP_TOP",
+    "RETURN_VALUE",
+    "RETURN_CONST",
+})
+_SEND_CALL_WINDOW = 32
+# inspect.CO_COROUTINE / CO_VARARGS / CO_VARKEYWORDS, spelled as
+# flag bits so the runtime path does not import inspect at all
+# (FIX-PASS-010).
 _CO_COROUTINE = 0x80
+_CO_VARARGS = 0x04
+_CO_VARKEYWORDS = 0x08
 _SELF_ATTR_MARKERS = (
-    # (attribute name, source marker it stands for, window)
-    ("_invokes", "self._invokes", 2),
-    ("_run_command", "self._run_command", 2),
-    ("send", "self.send", 2),
+    # (attribute name, source marker it stands for)
+    ("_invokes", "self._invokes"),
+    ("_run_command", "self._run_command"),
 )
 
 
@@ -282,40 +351,103 @@ def _function_code_objects(fn):
 
 
 def _instructions(code):
-    """The code object's instructions with CACHE entries removed,
-    so adjacency windows count real instructions on every Python
-    version the pin runs (3.11 device, 3.12 host)."""
+    """The code object's instructions with CACHE and EXTENDED_ARG
+    entries removed, so adjacency counts real instructions on
+    every Python version the pin runs (3.11 device, 3.12 host).
+    EXTENDED_ARG is a prefix encoding of the NEXT instruction's
+    argument, never an operation of its own (META-BRIDGE-019
+    assumption 1)."""
     return [
-        ins for ins in dis.get_instructions(code) if ins.opname != "CACHE"
+        ins
+        for ins in dis.get_instructions(code)
+        if ins.opname not in ("CACHE", "EXTENDED_ARG")
     ]
 
 
-def _adjacent_attr(instrs, receiver: str, attr: str, window: int) -> bool:
-    """True when a load of `receiver` is followed, within the next
-    `window` instructions, by an attribute load of `attr`."""
-    for idx, ins in enumerate(instrs):
+def _adjacent_attr(instrs, receiver: str, attr: str) -> bool:
+    """True when a load of `receiver` is IMMEDIATELY followed by
+    an attribute load of `attr` (FIX-PASS-011 pin-strict: a
+    chained receiver such as self.other.<attr> puts another
+    attribute load in between and does not match)."""
+    for idx in range(len(instrs) - 1):
+        ins = instrs[idx]
         if ins.opname in _RECEIVER_LOAD_OPS and ins.argval == receiver:
-            for nxt in instrs[idx + 1: idx + 1 + window]:
-                if nxt.opname in _ATTR_LOAD_OPS and nxt.argval == attr:
-                    return True
+            nxt = instrs[idx + 1]
+            if nxt.opname in _ATTR_LOAD_OPS and nxt.argval == attr:
+                return True
     return False
 
 
 def _adjacent_message_get_id(instrs) -> bool:
     """True for the coupled pattern message.get("id"): a load of
-    `message`, an attribute load of "get" within the next 3
-    instructions, and LOAD_CONST "id" immediately after it."""
-    for idx, ins in enumerate(instrs):
+    `message`, an attribute load of "get" as the very next
+    instruction, and LOAD_CONST "id" immediately after it
+    (FIX-PASS-011 pin-strict — message.other.get("id") fails)."""
+    for idx in range(len(instrs) - 2):
+        ins = instrs[idx]
         if ins.opname in _RECEIVER_LOAD_OPS and ins.argval == "message":
-            for j in range(idx + 1, min(idx + 4, len(instrs))):
-                nxt = instrs[j]
-                if nxt.opname in _ATTR_LOAD_OPS and nxt.argval == "get":
-                    if (
-                        j + 1 < len(instrs)
-                        and instrs[j + 1].opname == "LOAD_CONST"
-                        and instrs[j + 1].argval == "id"
-                    ):
+            get = instrs[idx + 1]
+            const = instrs[idx + 2]
+            if (
+                get.opname in _ATTR_LOAD_OPS
+                and get.argval == "get"
+                and const.opname == "LOAD_CONST"
+                and const.argval == "id"
+            ):
+                return True
+    return False
+
+
+def _run_in_executor_receiver_ok(instrs) -> bool:
+    """True when some attribute load of "run_in_executor" sits on
+    an accepted receiver (FIX-PASS-011 receiver rule, pin-strict):
+    (a) the immediately preceding instruction loads a variable
+    named loop / _loop / event_loop, or (b) an attribute load of
+    get_running_loop / get_event_loop appears within the
+    preceding _LOOP_FACTORY_WINDOW instructions — the call chain
+    of the pinned form, asyncio.get_running_loop().run_in_executor.
+    An attribute receiver (self._loop, self._executor, executor)
+    satisfies neither: its preceding instruction is an attribute
+    load or an unrelated variable load, never a loop variable."""
+    for idx, ins in enumerate(instrs):
+        if ins.opname in _ATTR_LOAD_OPS and ins.argval == "run_in_executor":
+            if idx >= 1:
+                prev = instrs[idx - 1]
+                if (
+                    prev.opname in _VAR_LOAD_OPS
+                    and prev.argval in _LOOP_RECEIVER_NAMES
+                ):
+                    return True
+            for prev in instrs[max(0, idx - _LOOP_FACTORY_WINDOW): idx]:
+                if (
+                    prev.opname in _ATTR_LOAD_OPS
+                    and prev.argval in _LOOP_FACTORY_ATTRS
+                ):
+                    return True
+    return False
+
+
+def _self_send_called(instrs) -> bool:
+    """True for the pinned self.send CALL FORM (FIX-PASS-011
+    pin-strict): a load of `self` immediately followed by an
+    attribute load of "send", where the loaded method is then
+    actually called — a CALL-family instruction appears within
+    the next _SEND_CALL_WINDOW instructions, before any
+    instruction that would consume the loaded method as a plain
+    value (store / pop / return). A referenced self.send
+    (`sender = self.send`, `_ = self.send`) is consumed by a
+    store/pop first and does not match; neither does a send
+    called on any other receiver."""
+    for idx in range(len(instrs) - 1):
+        ins = instrs[idx]
+        if ins.opname in _RECEIVER_LOAD_OPS and ins.argval == "self":
+            nxt = instrs[idx + 1]
+            if nxt.opname in _ATTR_LOAD_OPS and nxt.argval == "send":
+                for fwd in instrs[idx + 2: idx + 2 + _SEND_CALL_WINDOW]:
+                    if fwd.opname in _CALL_OPS:
                         return True
+                    if fwd.opname in _VALUE_SINK_OPS:
+                        break
     return False
 
 
@@ -348,6 +480,19 @@ def verify_invoke_shape_code(fn) -> None:
     params = code.co_varnames[: code.co_argcount]
     if params != ("self", "message"):
         structural.append("parameters are not (self, message)")
+    # FIX-PASS-011: the full fixture signature (META-BRIDGE-019
+    # assumption 4) — (self, message), both positional-or-keyword,
+    # no defaults. co_varnames alone cannot see positional-only
+    # parameters (they are counted in co_argcount), keyword-only
+    # parameters, *args/**kwargs, or defaults.
+    if (
+        code.co_posonlyargcount
+        or code.co_kwonlyargcount
+        or code.co_flags & (_CO_VARARGS | _CO_VARKEYWORDS)
+        or fn.__defaults__
+        or fn.__kwdefaults__
+    ):
+        structural.append("parameters are not (self, message)")
 
     consts: set = set()
     names: set = set()
@@ -360,15 +505,21 @@ def verify_invoke_shape_code(fn) -> None:
     missing = []
     if "link.result" not in consts:
         missing.append('"link.result"')
-    if "run_in_executor" not in names:
+    if "run_in_executor" not in names or not any(
+        _run_in_executor_receiver_ok(i) for i in per_code_instrs
+    ):
         missing.append("run_in_executor")
     if not any(_adjacent_message_get_id(i) for i in per_code_instrs):
         missing.append('message.get("id")')
-    for attr, marker, window in _SELF_ATTR_MARKERS:
+    for attr, marker in _SELF_ATTR_MARKERS:
         if attr not in names or not any(
-            _adjacent_attr(i, "self", attr, window) for i in per_code_instrs
+            _adjacent_attr(i, "self", attr) for i in per_code_instrs
         ):
             missing.append(marker)
+    if "send" not in names or not any(
+        _self_send_called(i) for i in per_code_instrs
+    ):
+        missing.append("self.send")
 
     if missing or structural:
         parts = []
