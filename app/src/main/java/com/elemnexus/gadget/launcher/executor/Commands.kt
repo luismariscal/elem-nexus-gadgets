@@ -55,7 +55,7 @@ private class ParamTypeException(val key: String) : Exception()
  */
 class Commands(private val context: Context) {
 
-    fun navigate(invokeId: String, params: JSONObject): HandlerResult {
+    fun navigate(invokeId: String?, params: JSONObject): HandlerResult {
         undeclared(params, "navigate")?.let { return it }
         val built = try {
             IntentSpecBuilder.buildNavigate(context, params)
@@ -94,7 +94,7 @@ class Commands(private val context: Context) {
         }
     }
 
-    fun open(invokeId: String, params: JSONObject): HandlerResult {
+    fun open(invokeId: String?, params: JSONObject): HandlerResult {
         undeclared(params, "open")?.let { return it }
         val built = try {
             IntentSpecBuilder.buildOpen(context, params)
@@ -128,7 +128,7 @@ class Commands(private val context: Context) {
         }
     }
 
-    fun intent(invokeId: String, params: JSONObject): HandlerResult {
+    fun intent(invokeId: String?, params: JSONObject): HandlerResult {
         undeclared(params, "intent")?.let { return it }
         // G6: consent is the gate. Without Luis's affirmative,
         // revocable consent, ONLY this command is refused — always as a

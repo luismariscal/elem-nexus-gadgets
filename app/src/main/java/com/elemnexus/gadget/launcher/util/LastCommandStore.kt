@@ -12,12 +12,17 @@ import java.io.File
  *
  * FIX-PASS-012 (LAUNCHER-014, Meta seam 1): the record now carries
  * the pinned link-layer invoke ID VERBATIM — the `message.get("id")`
- * the invoke verifier protects, forwarded by the Python overlay as
- * the bridge request ID (FIX-PASS-002). It is a correlation ID, not
+ * the invoke verifier protects. It is a correlation ID, not
  * a payload, and it is stored untransformed (never through
  * SafeLogger.safeName) so the card shows exactly the ID elem sent.
  * Records written before this pass simply have no invoke_id and
  * load back with a null invokeId.
+ *
+ * FIX-PASS-013 (LAUNCHER-015, META-BRIDGE-022 F1): the ID arrives
+ * as the bridge request's own `invoke_id` field, threaded separately
+ * from the request/correlation ID — never as the request ID — so an
+ * uncorrelated dispatch records null here instead of the overlay's
+ * per-call UUID.
  */
 object LastCommandStore {
 

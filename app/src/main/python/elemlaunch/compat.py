@@ -36,6 +36,21 @@ FIX-PASS-001 steps 5+6 (A1-01, A1-02, C1-B01..C1-M05):
   invoke_id() enforces the ID shape policy (string, 1..128 chars);
   empty, non-string, or oversized inbound IDs never become cache
   keys — run() takes the per-call UUID path for them.
+- FIX-PASS-013 (LAUNCHER-015, META-BRIDGE-022 F1): the two
+  identifiers are SEPARATED. ``request_id`` (the link invoke ID when
+  correlated, else a per-call UUID) is the bridge/result correlation
+  value ONLY: it keys the bridge request and the G5 envelopes this
+  module mints. ``invoke_id`` is invoke_patch.current_invoke_id()
+  alone — possibly None — and is the only value that may be labeled
+  an invoke ID downstream: it travels in the bridge request as its
+  own field and is what the Kotlin executor records on the
+  last-command card and the fallback notification. Before this pass
+  the single conflated ``command_id`` let a minted UUID reach those
+  surfaces labeled as the invoke ID. Python-side terminal outcomes
+  that never cross the bridge (non-catalog refusals, INVALID_PARAMS
+  rejections) are now also reported to the bridge's recordOutcome
+  hook so they update the last-command card (INT-4); recording is
+  best-effort and can never change the returned envelope.
 """
 
 from __future__ import annotations
@@ -144,10 +159,14 @@ class ElemExecutor(UpstreamExecutor):
         self._bridge = bridge
 
     def run(self, command: str, params: dict, timeout_ms: int | None = None) -> dict:
-        # A1-01 (FIX-PASS-002): key on the inbound link invoke ID
-        # when this call is a correlated dispatch; only fall back to
-        # a per-call UUID when no ID is reachable.
-        command_id = invoke_patch.current_invoke_id() or uuid.uuid4().hex
+        # FIX-PASS-013 (F1): the two identifiers, kept separate.
+        # invoke_id is the link layer's ID alone (None outside a
+        # correlated dispatch); request_id is the correlation value
+        # for the bridge request and the envelopes minted here — the
+        # invoke ID when there is one, else a per-call UUID. Only
+        # invoke_id is ever labeled an invoke ID downstream.
+        invoke_id = invoke_patch.current_invoke_id()
+        request_id = invoke_id or uuid.uuid4().hex
         # Transport ack (G7): routed by elemlaunch.events and never
         # dispatched. Accepted here only as a side-effect-free no-op.
         if command == TRANSPORT_ACK:
@@ -161,38 +180,47 @@ class ElemExecutor(UpstreamExecutor):
             or command in REFUSED_UPSTREAM_COMMANDS
             or command not in CATALOG
         ):
-            return ok(_refusal(command if isinstance(command, str) else "", command_id))
+            envelope = _refusal(
+                command if isinstance(command, str) else "", request_id
+            )
+            self._record(envelope, invoke_id)
+            return ok(envelope)
         # Contract validation REJECTS; invalid params never forward.
         problem = validate(command, params)
         if problem is not None:
-            return ok(_g5(
+            envelope = _g5(
                 command, "error", code="INVALID_PARAMS", message=problem,
-                command_id=command_id,
-            ))
+                command_id=request_id,
+            )
+            self._record(envelope, invoke_id)
+            return ok(envelope)
         if self._bridge is None:
             return ok(_g5(
                 command, "error", code="INTERNAL",
-                message="native bridge unavailable", command_id=command_id,
+                message="native bridge unavailable", command_id=request_id,
             ))
         request = json.dumps(
             {
-                "id": command_id,
+                "id": request_id,
+                "invoke_id": invoke_id,
                 "command": command,
                 "params": params,
             }
         )
         if len(request.encode("utf-8")) > MAX_PARAMS_BYTES + 512:
-            return ok(_g5(
+            envelope = _g5(
                 command, "error", code="INVALID_PARAMS",
-                message="params too large", command_id=command_id,
-            ))
+                message="params too large", command_id=request_id,
+            )
+            self._record(envelope, invoke_id)
+            return ok(envelope)
         try:
             raw = self._bridge.executeCommand(request)
             envelope = json.loads(raw)
         except Exception:
             return ok(_g5(
                 command, "error", code="INTERNAL",
-                message="native bridge failed", command_id=command_id,
+                message="native bridge failed", command_id=request_id,
             ))
         if not _envelope_complete(envelope, command):
             # A1-02: a malformed bridge reply never passes as a result;
@@ -200,6 +228,36 @@ class ElemExecutor(UpstreamExecutor):
             return ok(_g5(
                 command, "error", code="INTERNAL",
                 message="native bridge returned a malformed envelope",
-                command_id=command_id,
+                command_id=request_id,
             ))
         return ok(envelope)
+
+    def _record(self, envelope: dict, invoke_id: str | None) -> None:
+        """FIX-PASS-013: report a Python-side terminal outcome to the
+        bridge's recordOutcome hook so the last-command card updates
+        (INT-4) even though the command never crossed the bridge.
+
+        The record carries invoke_id ONLY — never request_id — so an
+        uncorrelated refusal records a null invoke ID, not the minted
+        UUID (F1 invariant). The recorded outcome is the envelope's
+        error code (the refusal category). Best-effort by design: a
+        missing or failing hook never changes the envelope run()
+        returns, and a bridge that predates the hook is skipped.
+        """
+        if self._bridge is None:
+            return
+        record_outcome = getattr(self._bridge, "recordOutcome", None)
+        if record_outcome is None:
+            return
+        error = envelope.get("error")
+        record = {
+            "command": envelope.get("command", ""),
+            "invoke_id": invoke_id,
+            "status": envelope.get("status", ""),
+            "ts": envelope.get("ts", 0),
+            "outcome": error.get("code") if isinstance(error, dict) else None,
+        }
+        try:
+            record_outcome(json.dumps(record))
+        except Exception:
+            pass
