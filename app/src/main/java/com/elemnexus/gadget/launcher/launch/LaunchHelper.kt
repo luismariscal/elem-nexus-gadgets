@@ -39,11 +39,15 @@ object LaunchHelper {
      * @param refuseOwnPackage for the `intent` command: after a
      *   successful advisory resolution, refuse if the resolved activity
      *   belongs to this app (§1 step 2).
+     * @param invokeId the link-layer invoke ID of the command being
+     *   launched (FIX-PASS-012): carried into the fallback
+     *   notification only — never into the intent, never logged.
      */
     fun launch(
         context: Context,
         built: BuiltLaunch,
-        refuseOwnPackage: Boolean = false
+        refuseOwnPackage: Boolean = false,
+        invokeId: String? = null
     ): LaunchOutcome {
         val locked = isLocked(context)
 
@@ -64,7 +68,7 @@ object LaunchHelper {
         }
 
         if (locked) {
-            return fallback(context, built, "keyguard_locked", locked = true)
+            return fallback(context, built, invokeId, "keyguard_locked", locked = true)
         }
 
         // Unlocked: make the actual start attempt through the observable
@@ -80,7 +84,7 @@ object LaunchHelper {
             context.startActivity(trampoline)
         } catch (_: Exception) {
             TrampolineRegistry.unregister(launchId)
-            return fallback(context, built, "background_start_unavailable", locked = false)
+            return fallback(context, built, invokeId, "background_start_unavailable", locked = false)
         }
 
         val signal = runBlocking {
@@ -104,7 +108,7 @@ object LaunchHelper {
                 } else {
                     // Resolved target raced away (e.g. disabled): the
                     // defined fallback, not a false direct (§1 step 6).
-                    fallback(context, built, "background_start_unavailable", locked = false)
+                    fallback(context, built, invokeId, "background_start_unavailable", locked = false)
                 }
             }
             TrampolineRegistry.Kind.SECURITY -> {
@@ -115,19 +119,19 @@ object LaunchHelper {
                         "security_exception", locked = false
                     )
                 } else {
-                    fallback(context, built, "background_start_unavailable", locked = false)
+                    fallback(context, built, invokeId, "background_start_unavailable", locked = false)
                 }
             }
             TrampolineRegistry.Kind.OTHER -> {
                 TrampolineRegistry.unregister(launchId)
-                fallback(context, built, "background_start_unavailable", locked = false)
+                fallback(context, built, invokeId, "background_start_unavailable", locked = false)
             }
             null -> {
                 // Trampoline never got covered within the window: the
                 // presentation was blocked. Fallback, never a false
                 // launched_direct.
                 TrampolineRegistry.finish(launchId)
-                fallback(context, built, "direct_launch_timeout", locked = false)
+                fallback(context, built, invokeId, "direct_launch_timeout", locked = false)
             }
         }
     }
@@ -135,12 +139,19 @@ object LaunchHelper {
     private fun fallback(
         context: Context,
         built: BuiltLaunch,
+        invokeId: String?,
         reason: String,
         locked: Boolean
     ): LaunchOutcome {
         val launchId = UUID.randomUUID().toString()
         PendingLaunchStore.put(context, launchId, built.pendingCommand, built.pendingParams)
-        val fsi = FallbackNotifier.post(context, launchId)
+        // FIX-PASS-012 (Meta seam 1): the notification carries the
+        // invoke ID + the fallback_notification outcome category.
+        val fsi = FallbackNotifier.post(
+            context, launchId,
+            invokeId = invokeId?.takeIf { it.isNotEmpty() },
+            outcome = "fallback_notification"
+        )
         val effectiveReason = if (!fsi) "full_screen_intent_denied" else reason
         SafeLogger.event(
             SafeLogger.Event.LAUNCH_RESULT,

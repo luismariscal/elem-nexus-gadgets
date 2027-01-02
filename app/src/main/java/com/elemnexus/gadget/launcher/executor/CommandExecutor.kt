@@ -71,15 +71,15 @@ class CommandExecutor(context: Context) {
         if (command !in CATALOG) {
             SafeLogger.commandRefused(command)
             val env = Envelope.notInCatalog(id, command)
-            recordLast(command, env)
+            recordLast(id, command, env)
             return env
         }
 
         val result = try {
             when (command) {
-                "navigate" -> commands.navigate(params)
-                "open" -> commands.open(params)
-                "intent" -> commands.intent(params)
+                "navigate" -> commands.navigate(id, params)
+                "open" -> commands.open(id, params)
+                "intent" -> commands.intent(id, params)
                 "places_list" -> commands.placesList(params)
                 "places_set" -> commands.placesSet(params)
                 "places_delete" -> commands.placesDelete(params)
@@ -99,7 +99,7 @@ class CommandExecutor(context: Context) {
                 id, command, command, result.code, result.message
             )
         }
-        recordLast(command, envelope)
+        recordLast(id, command, envelope)
         SafeLogger.event(
             SafeLogger.Event.COMMAND_COMPLETED,
             outcome = envelope.optString("status")
@@ -107,13 +107,26 @@ class CommandExecutor(context: Context) {
         return envelope
     }
 
-    /** L9: only safe fields ever reach the last-command surface. */
-    private fun recordLast(command: String, envelope: JSONObject) {
+    /**
+     * L9: only safe fields ever reach the last-command surface.
+     *
+     * FIX-PASS-012 (LAUNCHER-014, Meta seam 1): the record carries
+     * the invoke ID — the [id] this dispatch was claimed under,
+     * which is the link layer's invoke ID forwarded by the overlay
+     * (FIX-PASS-002) — verbatim. An empty ID (unclaimable, uncached)
+     * records as null: no surrogate is ever minted for the card.
+     * This runs ONLY on a real dispatch: the claim early-returns in
+     * execute() (cache hit, in-progress, reuse, busy) deliberately
+     * do not re-record, so a duplicate delivery can never regress
+     * the card to an older command (run-sheet CARD-4).
+     */
+    private fun recordLast(id: String, command: String, envelope: JSONObject) {
         val result = envelope.optJSONObject("result")
         LastCommandStore.save(
             appContext,
             LastCommandStore.Record(
                 command = command,
+                invokeId = id.takeIf { it.isNotEmpty() },
                 ts = envelope.optLong("ts"),
                 envelopeStatus = envelope.optString("status"),
                 outcome = result?.optString("outcome")?.takeIf { it.isNotEmpty() },

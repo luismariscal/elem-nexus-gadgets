@@ -54,6 +54,18 @@ jobs:
           APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
           sha256sum "$APK" | tee apk-sha256.txt
 
+      # Packaging-parity item 5 (LAUNCHER-014): the shipped Python
+      # module set must match the checked-in REVIEWED manifest
+      # exactly. The manifest is a lockfile — this step only reads
+      # it; it is never regenerated in CI. A failure here means the
+      # module set changed: regenerate locally with
+      # tests_python/generate_shipped_modules.py and land the
+      # reviewed manifest diff with the change that caused it.
+      - name: APK content assertion (shipped-modules manifest)
+        run: |
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -1)
+          python3 scripts/apk_manifest_check.py "$APK" tests_python/shipped_modules.txt
+
       - name: Upload unsigned APK artifact
         uses: actions/upload-artifact@v4
         with:

@@ -108,6 +108,8 @@ class BootReceiver : BroadcastReceiver() {
             .setContentText("Unlock once to reconnect elem")
             .setContentIntent(openApp)
             .build()
-        nm.notify(4101, notification)
+        // F-01: the ID is UnlockNoticePolicy's — SessionService
+        // cancels this exact notice when the session connects.
+        nm.notify(UnlockNoticePolicy.NOTIFICATION_ID, notification)
     }
 }

@@ -55,7 +55,7 @@ private class ParamTypeException(val key: String) : Exception()
  */
 class Commands(private val context: Context) {
 
-    fun navigate(params: JSONObject): HandlerResult {
+    fun navigate(invokeId: String, params: JSONObject): HandlerResult {
         undeclared(params, "navigate")?.let { return it }
         val built = try {
             IntentSpecBuilder.buildNavigate(context, params)
@@ -65,7 +65,7 @@ class Commands(private val context: Context) {
             return internalLaunchFailure()
         }
         val outcome = try {
-            LaunchHelper.launch(context, built)
+            LaunchHelper.launch(context, built, invokeId = invokeId)
         } catch (e: Exception) {
             return internalLaunchFailure()
         }
@@ -94,7 +94,7 @@ class Commands(private val context: Context) {
         }
     }
 
-    fun open(params: JSONObject): HandlerResult {
+    fun open(invokeId: String, params: JSONObject): HandlerResult {
         undeclared(params, "open")?.let { return it }
         val built = try {
             IntentSpecBuilder.buildOpen(context, params)
@@ -104,7 +104,7 @@ class Commands(private val context: Context) {
             return internalLaunchFailure()
         }
         val outcome = try {
-            LaunchHelper.launch(context, built)
+            LaunchHelper.launch(context, built, invokeId = invokeId)
         } catch (e: Exception) {
             return internalLaunchFailure()
         }
@@ -128,7 +128,7 @@ class Commands(private val context: Context) {
         }
     }
 
-    fun intent(params: JSONObject): HandlerResult {
+    fun intent(invokeId: String, params: JSONObject): HandlerResult {
         undeclared(params, "intent")?.let { return it }
         // G6: consent is the gate. Without Luis's affirmative,
         // revocable consent, ONLY this command is refused — always as a
@@ -179,7 +179,7 @@ class Commands(private val context: Context) {
         // ParamTypeException catch for this handler is the one around
         // the strict readers in the own-package pre-check above.
         val outcome = try {
-            LaunchHelper.launch(context, built, refuseOwnPackage = true)
+            LaunchHelper.launch(context, built, refuseOwnPackage = true, invokeId = invokeId)
         } catch (e: Exception) {
             return internalLaunchFailure()
         }

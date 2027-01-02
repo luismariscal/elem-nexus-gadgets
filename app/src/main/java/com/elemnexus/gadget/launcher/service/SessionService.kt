@@ -214,5 +214,9 @@ class SessionService : Service() {
     private fun updateNotification(state: String) {
         val nm = getSystemService(NotificationManager::class.java)
         nm.notify(NOTIFICATION_ID, buildNotification(state))
+        // F-01 (LAUNCHER-014): the connected transition is where
+        // BootReceiver's pre-unlock "Unlock once" notice becomes
+        // stale — cancel it here, at the transition itself.
+        UnlockNoticePolicy.cancelIfStale(this, state)
     }
 }

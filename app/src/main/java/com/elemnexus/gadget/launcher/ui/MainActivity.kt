@@ -10,6 +10,7 @@ import com.elemnexus.gadget.launcher.pairing.OnboardingActivity
 import com.elemnexus.gadget.launcher.pairing.PairingManager
 import com.elemnexus.gadget.launcher.places.PlacesEditorActivity
 import com.elemnexus.gadget.launcher.service.SessionService
+import com.elemnexus.gadget.launcher.service.UnlockNoticePolicy
 import com.elemnexus.gadget.launcher.util.LastCommandStore
 import com.elemnexus.gadget.launcher.util.SettingsStore
 import java.text.DateFormat
@@ -17,8 +18,8 @@ import java.util.Date
 
 /**
  * Launcher home: pairing/session status and the L9 last-command
- * surface — command name, time, and result only, never payload
- * contents.
+ * surface — command name, time, invoke ID, and result only, never
+ * payload contents.
  */
 class MainActivity : Activity() {
 
@@ -70,6 +71,11 @@ class MainActivity : Activity() {
             SessionService.start(this)
         }
         val session = GadgetBridge.sessionState
+        // F-01 (LAUNCHER-014), defensive arm: opening the app while
+        // connected also clears BootReceiver's stale unlock notice
+        // (the primary cancel is SessionService's, at the connected
+        // transition itself).
+        UnlockNoticePolicy.cancelIfStale(this, session)
         statusText.text = buildString {
             append(if (paired) "Paired with your Muse\n" else "Not paired yet\n")
             append("Session: ").append(session)
@@ -85,6 +91,11 @@ class MainActivity : Activity() {
                 if (last.outcome != null) append(" · ").append(last.outcome)
                 if (last.reason != null && last.reason != "none") {
                     append(" · ").append(last.reason)
+                }
+                // FIX-PASS-012 (Meta seam 1): the invoke ID, verbatim
+                // — correlation evidence, never payload.
+                if (last.invokeId != null) {
+                    append("\ninvoke ID: ").append(last.invokeId)
                 }
             }
         }

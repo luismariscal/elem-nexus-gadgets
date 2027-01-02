@@ -5,12 +5,14 @@ import android.content.Intent
 import android.os.Bundle
 import android.widget.Button
 import android.widget.Switch
+import android.widget.TextView
 import android.widget.Toast
 import com.elemnexus.gadget.launcher.pairing.PairingManager
 import com.elemnexus.gadget.launcher.places.PlacesEditorActivity
 import com.elemnexus.gadget.launcher.service.SessionService
 import com.elemnexus.gadget.launcher.bridge.PyCall
 import com.elemnexus.gadget.launcher.util.CrashReporter
+import com.elemnexus.gadget.launcher.util.ResetOutcomeStore
 import com.elemnexus.gadget.launcher.util.SettingsStore
 
 /**
@@ -19,6 +21,9 @@ import com.elemnexus.gadget.launcher.util.SettingsStore
  * app (§0.5/N13 — no other UI, command, or code path requests one).
  */
 class SettingsActivity : Activity() {
+
+    private lateinit var resetStatus: TextView
+    private lateinit var resetButton: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -56,8 +61,15 @@ class SettingsActivity : Activity() {
         // Now the activity stays open, the button disables while the
         // reset runs, and a status line + Toast report the outcome:
         // reset done, or reset DEFERRED with pairing unchanged.
-        val resetStatus = Ui.body(this, "")
-        lateinit var resetButton: Button
+        //
+        // FIX-PASS-012 (E4 pattern audit, E4-N01): the outcome is a
+        // PERSISTED record (ResetOutcomeStore), written before any
+        // display; this screen re-renders from the record in
+        // renderResetOutcome(). Before this pass the outcome lived
+        // only in the status view + Toast, so a rotation mid-reset
+        // destroyed the only copy and the worker's report posted to
+        // the dead activity was dropped — the outcome was lost.
+        resetStatus = Ui.body(this, "")
         resetButton = Ui.button(this, "Reset pairing") {
             // Quiesced reset (FIX-PASS-001 step 9, FIX-PASS-002
             // Meta N-02): the session is stopped AND the Python
@@ -70,8 +82,14 @@ class SettingsActivity : Activity() {
             // pairing state is left untouched and the deferral is
             // logged, never swallowed-and-proceeded. (Fail-closed
             // logic unchanged in FIX-PASS-003; only its visibility.)
-            resetButton.isEnabled = false
-            resetStatus.text = "Resetting pairing…"
+            //
+            // FIX-PASS-012: in_progress is persisted BEFORE the
+            // worker starts, and the terminal outcome is persisted
+            // BEFORE the UI is told — display always re-renders
+            // from the record, so rotation or process death at any
+            // point loses nothing.
+            ResetOutcomeStore.save(this, ResetOutcomeStore.STATE_IN_PROGRESS)
+            renderResetOutcome()
             Thread({
                 SessionService.stop(this)
                 var quiesced = true
@@ -92,21 +110,26 @@ class SettingsActivity : Activity() {
                     )
                 }
                 val done = quiesced
+                ResetOutcomeStore.save(
+                    this,
+                    if (done) {
+                        ResetOutcomeStore.STATE_DONE
+                    } else {
+                        ResetOutcomeStore.STATE_DEFERRED
+                    }
+                )
                 runOnUiThread {
                     if (!isFinishing && !isDestroyed) {
-                    if (done) {
-                        resetStatus.text =
-                            "Pairing reset. Pair again from the onboarding screen."
-                        Toast.makeText(this, "Pairing reset", Toast.LENGTH_LONG).show()
-                    } else {
-                        resetStatus.text =
-                            "Pairing was NOT reset: the gadget session did not stop " +
-                            "in time. Pairing is unchanged — try again."
-                        resetButton.isEnabled = true
+                        renderResetOutcome()
                         Toast.makeText(
-                            this, "Pairing was not reset — try again", Toast.LENGTH_LONG
+                            this,
+                            if (done) {
+                                "Pairing reset"
+                            } else {
+                                "Pairing was not reset — try again"
+                            },
+                            Toast.LENGTH_LONG
                         ).show()
-                    }
                     }
                 }
             }, "elem-reset").start()
@@ -115,6 +138,7 @@ class SettingsActivity : Activity() {
         }
         column.addView(resetButton)
         column.addView(resetStatus)
+        renderResetOutcome()
 
         column.addView(Ui.heading(this, "Shut down"))
         column.addView(
@@ -129,5 +153,47 @@ class SettingsActivity : Activity() {
             SessionService.stop(this)
             finishAffinity()
         })
+    }
+
+    /**
+     * Re-render the reset status line + button state FROM the
+     * persisted outcome record (FIX-PASS-012). Called on create
+     * (covers rotation and process-death recreation), on tap, and
+     * when the worker lands — the view never holds the only copy
+     * of the outcome.
+     */
+    private fun renderResetOutcome() {
+        val display = ResetOutcomeStore.resolve(
+            ResetOutcomeStore.load(this),
+            System.currentTimeMillis(),
+            PairingManager.isPaired(this)
+        )
+        when (display) {
+            ResetOutcomeStore.Display.NONE -> {
+                resetStatus.text = ""
+                resetButton.isEnabled = true
+            }
+            ResetOutcomeStore.Display.IN_PROGRESS -> {
+                resetStatus.text = "Resetting pairing…"
+                resetButton.isEnabled = false
+            }
+            ResetOutcomeStore.Display.DONE -> {
+                resetStatus.text =
+                    "Pairing reset. Pair again from the onboarding screen."
+                resetButton.isEnabled = true
+            }
+            ResetOutcomeStore.Display.DEFERRED -> {
+                resetStatus.text =
+                    "Pairing was NOT reset: the gadget session did not stop " +
+                    "in time. Pairing is unchanged — try again."
+                resetButton.isEnabled = true
+            }
+            ResetOutcomeStore.Display.INTERRUPTED -> {
+                resetStatus.text =
+                    "The last reset attempt did not report an outcome. " +
+                    "Pairing is unchanged — you can try again."
+                resetButton.isEnabled = true
+            }
+        }
     }
 }

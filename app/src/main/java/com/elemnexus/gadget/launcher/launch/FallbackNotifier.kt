@@ -12,8 +12,14 @@ import android.os.Build
  * Posts the locked/blocked-launch fallback on channel
  * `launcher_fallback` at IMPORTANCE_HIGH (Spec §1). Both the
  * contentIntent and the fullScreenIntent target the explicit internal
- * FallbackLaunchActivity. The notification text is generic — it never
- * contains a destination, label, or payload.
+ * FallbackLaunchActivity. The notification text never contains a
+ * destination, label, or payload.
+ *
+ * FIX-PASS-012 (LAUNCHER-014, Meta seam 1): the notification DOES
+ * carry the command's invoke ID and the outcome category as its
+ * sub-text — a correlation ID is not a payload, and the run sheet
+ * (FB-1) identifies the fallback by invoke ID. Nothing else about
+ * the command reaches the notification.
  *
  * Returns whether the full-screen intent was attached (false when the
  * Android 14+ grant is denied; the high-importance notification is
@@ -67,7 +73,12 @@ object FallbackNotifier {
     }
 
     /** Posts the fallback; returns true if fullScreenIntent was attached. */
-    fun post(context: Context, launchId: String): Boolean {
+    fun post(
+        context: Context,
+        launchId: String,
+        invokeId: String? = null,
+        outcome: String? = null
+    ): Boolean {
         createChannel(context)
         val intent = Intent(context, FallbackLaunchActivity::class.java).apply {
             putExtra(FallbackLaunchActivity.EXTRA_LAUNCH_ID, launchId)
@@ -88,12 +99,29 @@ object FallbackNotifier {
             .setContentIntent(pending)
             .setAutoCancel(true)
             .setCategory(Notification.CATEGORY_CALL)
+        // FIX-PASS-012: outcome category + invoke ID, verbatim, as
+        // the sub-text — correlation evidence, never payload.
+        val subText = subText(invokeId, outcome)
+        if (subText != null) builder.setSubText(subText)
         if (fsiAllowed) {
             builder.setFullScreenIntent(pending, true)
         }
         val nm = context.getSystemService(NotificationManager::class.java)
         nm.notify(allocatedId, builder.build())
         return fsiAllowed
+    }
+
+    /**
+     * The sub-text line (FIX-PASS-012): "<outcome> · invoke ID <id>",
+     * either part omittable, null when neither is known. Pure and
+     * JVM-testable.
+     */
+    internal fun subText(invokeId: String?, outcome: String?): String? {
+        val parts = listOfNotNull(
+            outcome?.takeIf { it.isNotEmpty() },
+            invokeId?.takeIf { it.isNotEmpty() }?.let { "invoke ID $it" }
+        )
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
     }
 
     fun cancel(context: Context, launchId: String) {
