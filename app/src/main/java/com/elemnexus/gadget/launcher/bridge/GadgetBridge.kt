@@ -83,11 +83,11 @@ object GadgetBridge {
      * uncorrelated) is never read here. Pure — JVM-testable.
      */
     internal fun parseInvokeId(request: JSONObject): String? =
-        if (request.get("invoke_id") is String) {
-            request.getString("invoke_id").takeIf { it.isNotEmpty() }
-        } else {
-            null
-        }
+        // Total: opt() never throws (absent -> null); the type check
+        // rejects mistyped values and JSONObject.NULL alike. (get()
+        // threw JSONException on the absent case — CI run
+        // 53344092138, InvokeIdThreadingTest line 43.)
+        (request.opt("invoke_id") as? String)?.takeIf { it.isNotEmpty() }
 
     /** Called from Python (FIX-PASS-013): record a terminal outcome
      *  the overlay decided without dispatching — a non-catalog
